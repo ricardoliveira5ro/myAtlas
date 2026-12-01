@@ -351,3 +351,49 @@ is interrupted.
 - Database: `max_connections = 40`, five idle JDBC connections per database.
 - Hosts: about `492Mi` / `415Mi` available memory and `1.5Gi` / `1.3Gi` swap free on instances 1 and 2 respectively.
 - Secrets: `.env.production` is mode `600`, owned by `deploy`, ignored by git, untracked, and identical on both hosts.
+
+## Email outage
+
+Resend is an external dependency. Stage 2 uses it only for the M5.3 test email through HTTPS/443; OCI Email Delivery is not a fallback because Always Free shows 0/day.
+
+### Symptoms
+
+- `send-test-email.sh` returns a non-2xx response: `401` (bad key), `400` (invalid request), `429` (rate limit), or `5xx` (Resend-side failure).
+- The expected test email does not arrive. In Stage 3 this means verification emails are degraded.
+
+### Checks
+
+1. Check the Resend status page linked from the dashboard. Confirm the domain status is `verified`, not `partially_verified` or `temporary_failure`.
+2. Confirm public DNS from instance 1:
+
+   ```sh
+   dig +short @1.1.1.1 send.myatlas.services CNAME
+   dig +short @1.1.1.1 send.myatlas.services MX
+   dig +short @1.1.1.1 resend._domainkey.myatlas.services TXT
+   dig +short @1.1.1.1 _dmarc.myatlas.services TXT
+   ```
+
+   Expected: CNAME `send.forge.rmta.net.`, MX `10 feedback.forge.rmta.net.`, the DKIM TXT shown in Resend, and DMARC at `p=none` with the owner's `rua`.
+3. Confirm the key line exists without printing it:
+
+   ```sh
+   cd /srv/myatlas/app
+   grep -q '^RESEND_API_KEY=' infra/compose/.env.production && printf 'key line present\n'
+   ```
+
+4. Retest without exposing the key in arguments, traces, or logs:
+
+   ```sh
+   RESEND_API_KEY="$(sed -n "s/^RESEND_API_KEY=//p" infra/compose/.env.production)" ./scripts/ops/send-test-email.sh <OWNER_EMAIL>
+   unset RESEND_API_KEY
+   ```
+
+5. For Stage 3 services, inspect application logs for safe error codes only. Never log `RESEND_API_KEY` or Authorization headers.
+
+### Key rotation
+
+If the key is exposed, revoke it in Resend, generate a replacement, update only the `RESEND_API_KEY=` line in `/srv/myatlas/app/infra/compose/.env.production` (mode `600`, owned by `deploy`, git-ignored), then rerun the test. Do not paste keys into tickets or chat.
+
+### Escalation
+
+If DNS and the key are correct but delivery still fails, check Resend status and the Free quota (100/day, 3,000/month), then report degraded verification to the owner. Do not fall back to SMTP/25 or OCI Email Delivery.
