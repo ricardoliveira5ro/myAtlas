@@ -22,7 +22,8 @@ bucket="${BACKUP_BUCKET:-myatlas-backups}"
 auth_args=(--auth "${OCI_CLI_AUTH:-instance_principal}")
 object="$(
 	oci os object list "${auth_args[@]}" --bucket-name "$bucket" --prefix "$prefix" \
-		--query 'data[].name' --output text | sort | tail -n 1
+		--query 'data[].name' --output json |
+		python3 -c 'import json,sys; print(*json.load(sys.stdin), sep="\n")' | sort | tail -n 1
 )"
 if [[ -z "$object" ]]; then
 	printf 'No backup objects found under %s.\n' "$prefix" >&2

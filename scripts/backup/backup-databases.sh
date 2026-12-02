@@ -50,7 +50,7 @@ for database in "${databases[@]}"; do
 
 	encrypted_file="$staging/${database}-${timestamp}.dump.age"
 	mkdir -p "$staging"
-	docker exec "$postgres_container" pg_dump -Fc --no-owner --no-privileges "$database" |
+	docker exec "$postgres_container" pg_dump -U "${POSTGRES_ADMIN_USER:-postgres}" -Fc --no-owner --no-privileges "$database" |
 		age -r "$AGE_PUBLIC_KEY" -o "$encrypted_file"
 	oci os object put "${auth_args[@]}" --bucket-name "$bucket" --name "$daily_object" --file "$encrypted_file"
 	if [[ "$day" == "Sunday" ]]; then

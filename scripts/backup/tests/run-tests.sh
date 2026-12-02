@@ -32,6 +32,7 @@ make_backup_stubs() {
 	cat > "$bin/docker" <<'EOS'
 #!/usr/bin/env bash
 set -Eeuo pipefail
+printf '%s\n' "$*" >> "${OCI_LOG:-/dev/null}"
 printf 'fake dump\n'
 EOS
 	cat > "$bin/age" <<'EOS'
@@ -63,7 +64,7 @@ make_verify_stubs() {
 set -Eeuo pipefail
 printf '%s\n' "$*" >> "${OCI_LOG:-/dev/null}"
 if [[ "$*" == *"object list"* ]]; then
-	printf '%s\n' "daily/account_db-${VERIFY_OBJECT_TAG:-20261201T000000Z}.dump.age"
+	printf '[\n  "daily/account_db-%s.dump.age"\n]\n' "${VERIFY_OBJECT_TAG:-20261201T000000Z}"
 	exit 0
 fi
 file=""
@@ -99,6 +100,7 @@ EOS
 	cat > "$bin/age" <<'EOS'
 #!/usr/bin/env bash
 set -Eeuo pipefail
+printf '%s\n' "$*" >> "${OCI_LOG:-/dev/null}"
 out=""
 while [[ $# -gt 0 ]]; do
 	case "$1" in
@@ -156,6 +158,7 @@ test_backup_sunday_and_cleanup() {
 	assert_contains "$log" "daily/account_db-20261201T000000Z.dump.age"
 	assert_contains "$log" "weekly/account_db-20261201T000000Z.dump.age"
 	assert_contains "$log" "weekly/social_db-20261201T000000Z.dump.age"
+	assert_contains "$log" "pg_dump -U postgres -Fc --no-owner --no-privileges account_db"
 	assert_not_contains "$log" "--auth instance_principal"
 	[[ ! -e "$staging/old.dump.age" ]] || fail "old staging file was not deleted"
 }
@@ -181,6 +184,8 @@ test_verify_success() {
 	assert_contains "$out" "daily/account_db-20261201T000000Z.dump.age"
 	assert_contains "$out" "age header ok"
 	assert_contains "$log" "--auth api_key"
+	assert_contains "$log" "--output json"
+	assert_not_contains "$log" "--output text"
 }
 
 test_verify_bad_header() {
@@ -210,6 +215,27 @@ test_restore() {
 	assert_contains "$log" "account_service_marker"
 	assert_contains "$log" "flyway_schema_history"
 	assert_contains "$out" "restore verification ok"
+	assert_contains "$out" "account_service_marker count: 1"
+	assert_contains "$out" "1|1|init|t"
+}
+
+test_restore_local_dump() {
+	local out="$work/restore-local.out" log="$work/restore-local.log" staging="$work/staging-restore-local"
+	make_restore_stubs
+	mkdir -p "$staging"
+	printf 'age-encryption.org/v1\n' > "$work/account_db-local.dump.age"
+	: > "$work/age-local.key"
+	: > "$log"
+	PATH="$bin:$PATH" OCI_LOG="$log" STAGING_DIR="$staging" RESTORE_CONTAINER=myatlas-restore-local \
+		bash "$restore_script" --dump "$work/account_db-local.dump.age" --database account_db --private-key "$work/age-local.key" > "$out" 2>&1
+	assert_not_contains "$log" "object get"
+	assert_contains "$log" "-d -i"
+	assert_contains "$log" "CREATE DATABASE account_db"
+	assert_contains "$log" "pg_restore"
+	assert_contains "$out" "restore verification ok"
+	assert_contains "$out" "account_service_marker count: 1"
+	assert_contains "$out" "1|1|init|t"
+	[[ -f "$work/account_db-local.dump.age" ]] || fail "source dump was deleted"
 }
 
 test_backup_dry_run
@@ -218,4 +244,5 @@ test_backup_monday_no_weekly
 test_verify_success
 test_verify_bad_header
 test_restore
+test_restore_local_dump
 printf 'M6.3 tests passed\n'

@@ -397,3 +397,183 @@ If the key is exposed, revoke it in Resend, generate a replacement, update only 
 ### Escalation
 
 If DNS and the key are correct but delivery still fails, check Resend status and the Free quota (100/day, 3,000/month), then report degraded verification to the owner. Do not fall back to SMTP/25 or OCI Email Delivery.
+
+## Restore DB
+
+### Symptoms
+
+- A production database needs point-in-time recovery, a marker/Flyway check fails, or a deploy must be verified from a known-good dump.
+- The latest backup upload succeeded but the restore rehearsal has not been run for the selected object.
+
+### Checks
+
+1. On instance 1 as `deploy`, list daily objects and verify the selected age header:
+
+   ```sh
+   cd /srv/myatlas/app
+   env BACKUP_BUCKET=myatlas-backups OCI_CLI_AUTH=instance_principal OCI_CLI_REGION=uk-london-1 OCI_CLI_NAMESPACE=lrfpukhbmbpq ./scripts/backup/verify-backup.sh
+   oci os object list --auth instance_principal --bucket-name myatlas-backups --prefix daily/ --output json | jq -r '.data[] | [.name, (.size // ."size-in-bytes")] | @tsv'
+   ```
+
+   Expected: non-empty `daily/<database>-<timestamp>.dump.age` objects and `age header ok`.
+2. On instance 1, download the chosen object without reading the private key:
+
+   ```sh
+   mkdir -p /srv/myatlas/backups
+   oci os object get --auth instance_principal --bucket-name myatlas-backups --name daily/<object> --file /srv/myatlas/backups/<file> --output json >/dev/null
+   head -c 21 /srv/myatlas/backups/<file>
+   ```
+
+   Expected: `age-encryption.org/v1`.
+3. On the owner workstation, confirm Docker, the pinned image, and `age`, then copy the dump:
+
+   ```sh
+   docker version
+   docker info
+   age --version
+   docker run --rm postgis/postgis:18-3.6 postgres --version
+   scp -i <SSH_PRIVATE_KEY_PATH> deploy@myatlas.services:/srv/myatlas/backups/<file> .
+   ```
+
+   Expected: Docker server is available, `age` is installed, PostGIS reports PostgreSQL 18, and the copy completes.
+4. Restore into a clean local container using the offline private key:
+
+   ```sh
+   ./scripts/backup/restore-database.sh --dump "./<file>" --database <database> --private-key <AGE_PRIVATE_KEY_PATH>
+   ```
+
+   Expected for `account_db`: `restore verification ok`, `account_service_marker count: 1`, and a successful `flyway_schema_history` row such as `1|1|baseline|t`. No `role ... does not exist` error should appear. The script removes its temporary container and files on exit.
+
+### Escalation
+
+If the header check, download, or restore fails, preserve the object name and journal output, do not modify production, and report the failure with the restore timestamp. The RTO target is 1 day; escalate immediately if the selected dump cannot be restored within that window.
+
+## Backup failure
+
+### Symptoms
+
+- `myatlas-backup.timer` is inactive or has no next run.
+- `journalctl -u myatlas-backup.service` shows a failed run or missing daily objects.
+- `verify-backup.sh` reports no objects, an empty object, or an age header failure.
+
+### Checks
+
+1. Check timer state:
+
+   ```sh
+   systemctl is-enabled myatlas-backup.timer
+   systemctl is-active myatlas-backup.timer
+   systemctl list-timers myatlas-backup.timer --no-pager
+   ```
+
+   Expected: `enabled`, `active`, and a future `myatlas-backup.timer` line.
+2. Inspect the last run:
+
+   ```sh
+   sudo journalctl -u myatlas-backup.service -n 50 --no-pager
+   ```
+
+   Expected: one line per database (`account_db -> daily/...`, etc.), four OCI uploads, and `Finished myatlas-backup.service`.
+3. Verify the current backup and configuration without printing secrets:
+
+   ```sh
+   cd /srv/myatlas/app
+   env BACKUP_BUCKET=myatlas-backups OCI_CLI_AUTH=instance_principal OCI_CLI_REGION=uk-london-1 OCI_CLI_NAMESPACE=lrfpukhbmbpq ./scripts/backup/verify-backup.sh
+   stat -c '%a %U:%G %n' /etc/myatlas/backup.env /etc/myatlas/age.pub
+   grep -q '^AGE_PUBLIC_KEY=' /etc/myatlas/backup.env && printf 'age public key line present\n'
+   ```
+
+   Expected: `backup.env` is `600 deploy:deploy`, `age.pub` is `644 root:root`, and verification prints `age header ok`.
+4. If the unit files were changed, verify them before reinstalling:
+
+   ```sh
+   systemd-analyze verify /etc/systemd/system/myatlas-backup.service /etc/systemd/system/myatlas-backup.timer
+   sudo systemctl daemon-reload
+   sudo systemctl restart myatlas-backup.timer
+   sudo systemctl start myatlas-backup.service
+   ```
+
+### Escalation
+
+If `pg_dump` reports a missing role, confirm `POSTGRES_ADMIN_USER` in `backup.env` matches the compose database user. If OCI returns authorization errors, recheck dynamic-group membership and `myatlas-backup-policy`; do not add broader statements without owner approval. Never paste keys, etags, or full object payloads into tickets; object names and exit codes are sufficient.
+
+## Encryption key loss
+
+### Symptoms
+
+- The offline `age` private key is lost, unreadable, or exposed.
+- Existing `.dump.age` objects cannot be decrypted.
+
+### Checks
+
+1. Confirm only the public key exists on the instance:
+
+   ```sh
+   stat -c '%a %U:%G %n' /etc/myatlas/age.pub
+   test ! -e /etc/myatlas/age.key && printf 'no private key on instance\n'
+   grep -q '^AGE_PUBLIC_KEY=' /etc/myatlas/backup.env && printf 'age public key line present\n'
+   ```
+
+   Expected: `644 root:root`, `no private key on instance`, and `age public key line present`.
+2. Confirm the offline private key path on the owner workstation without printing its contents:
+
+   ```sh
+   stat -c '%a %U:%G %n' <AGE_PRIVATE_KEY_PATH>
+   ```
+
+   Expected: a mode `600` file in offline custody.
+
+### Recovery
+
+Losing the offline private key makes all existing backups unrecoverable. Do not attempt to decrypt them with a newly generated key. If the key is lost or exposed, generate a new pair in offline custody, install only the new public key, update `AGE_PUBLIC_KEY` in `/etc/myatlas/backup.env`, and take a fresh backup:
+
+```sh
+age-keygen -o <NEW_PRIVATE_KEY_PATH> 2> <NEW_PUBLIC_KEY_PATH>
+sudo install -o root -g root -m 644 <NEW_PUBLIC_KEY_PATH> /etc/myatlas/age.pub
+sudo systemctl start myatlas-backup.service
+sudo journalctl -u myatlas-backup.service -n 50 --no-pager
+```
+
+Then run "Backup failure" checks and a fresh "Restore DB" rehearsal against the new object. Destroy or securely archive the exposed old key pair only after the owner confirms custody.
+
+### Escalation
+
+Report key loss immediately as a loss-of-backups incident. The RPO/RTO values in ADR-0007 do not apply until a new verified backup exists.
+
+## Object Storage/quota pressure
+
+### Symptoms
+
+- OCI uploads fail with quota or object-limit errors.
+- Bucket usage grows without older objects disappearing.
+- `verify-backup.sh` returns an unexpectedly old object.
+
+### Checks
+
+1. List daily and weekly object counts and sizes:
+
+   ```sh
+   oci os object list --auth instance_principal --bucket-name myatlas-backups --prefix daily/ --output json | jq -r '.data[] | [.name, (.size // ."size-in-bytes")] | @tsv'
+   oci os object list --auth instance_principal --bucket-name myatlas-backups --prefix weekly/ --output json | jq -r '.data[] | [.name, (.size // ."size-in-bytes")] | @tsv'
+   ```
+
+   Expected: up to 7 daily objects and up to 4 weekly objects in a 28-day window.
+2. Check lifecycle rules:
+
+   ```sh
+   oci os object-lifecycle-policy get --bucket-name myatlas-backups --output json | jq -r '.data.items[] | [.name,.target,."time-amount",."time-unit"] | @tsv'
+   oci os object-lifecycle-policy get --bucket-name myatlas-backups --output json | jq -r '.data.items[]."object-name-filter"."inclusion-prefixes"[]'
+   ```
+
+   Expected: `delete-daily-after-7-days` (`7`, `DAYS`, `daily/`) and `delete-weekly-after-28-days` (`28`, `DAYS`, `weekly/`).
+3. Check instance staging disk:
+
+   ```sh
+   df -h /srv/myatlas/backups /var/tmp
+   ```
+
+   Expected: adequate free space; staging cleanup removes files older than 2 days after successful uploads.
+
+### Escalation
+
+Do not delete recent backups or broaden lifecycle rules without owner approval. If quota is exhausted, confirm the newest verified restore point first, then escalate to the owner for a temporary retention change or quota increase.

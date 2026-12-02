@@ -122,4 +122,57 @@ ssh -i ~/.ssh/myatlas_prod deploy@145.241.233.195 'oci os object delete --auth i
 - Test-first evidence: the harness first failed with exit `127` because the scripts did not exist; then exposed two test-stub issues (short database names and an `age` stub not consuming stdin) and one implementation issue (Flyway `|` delimiter). Final harness run: `M6.3 tests passed`, exit `0`.
 - Validation: `bash -n scripts/backup/*.sh scripts/backup/tests/run-tests.sh` passed. `shellcheck` is absent on the workstation, so each script was piped to `shellcheck -s bash -` on instance 1; all four reported clean.
 
-**Open checks:** no live backup has run yet; live execution is introduced by M6.5/M6.6 after keys, env, systemd, and restore rehearsal are in place.
+**Open checks:** live backup execution is recorded in M6.5; restore rehearsal is recorded in M6.6.
+
+### M6.4 — Generate and install the encryption key pair
+
+**Result:** VM-side configuration accepted. Owner action is still pending: store the private key in offline custody and run `shred -u /tmp/opencode/myatlas-age.key`.
+
+- The `age` key pair was generated locally with the extracted `/tmp/opencode/age-pkg/usr/bin/age-keygen` because the workstation package was unavailable. The public key is `age1phyjhr7my9kk9waw97fdkekfvzar5ev34xxpyn2qz23v382txyes3epud5`; the private key was never printed or sent to the instance.
+- Instance 1 has `/etc/myatlas/age.pub` with mode `644 root:root`.
+- Instance 1 has `/etc/myatlas/backup.env` with mode `600 deploy:deploy`, containing `AGE_PUBLIC_KEY`, `BACKUP_BUCKET=myatlas-backups`, `OCI_CLI_AUTH=instance_principal`, `OCI_CLI_REGION=uk-london-1`, `OCI_CLI_NAMESPACE=lrfpukhbmbpq`, and, after the M6.5 failure fix, `POSTGRES_ADMIN_USER=postgres`.
+- Public key match verified; `/etc/myatlas/age.key` does not exist on instance 1.
+
+### M6.5 — Install the systemd service and timer
+
+**Result:** Accepted. The timer is enabled and active, with next run `Wed 2026-12-02 02:44:43 UTC`. The first manual run completed successfully with four dumps, four uploads, and no secret values in the journal.
+
+- Created `infra/systemd/myatlas-backup.service` and `infra/systemd/myatlas-backup.timer` exactly as planned: `oneshot` as `deploy:deploy`, `EnvironmentFile=/etc/myatlas/backup.env`, `WorkingDirectory=/srv/myatlas/app`, `After=docker.service`, `Requires=docker.service`, and daily `02:30:00 UTC` with `Persistent=true` and `RandomizedDelaySec=15m`.
+- Backup scripts and unit files were staged on instance 1 without sudo. Remote `bash -n` and `systemd-analyze verify /tmp/myatlas-backup.service /tmp/myatlas-backup.timer` passed before installation.
+- The owner installed the units with sudo, ran `systemctl daemon-reload`, and enabled the timer. `systemctl is-enabled` returned `enabled`; `systemctl is-active` returned `active`.
+- The first run at `16:35:41 UTC` failed with `pg_dump ... FATAL: role "root" does not exist`. Root cause: `docker exec ... pg_dump` used the container's default OS role. Added `-U "${POSTGRES_ADMIN_USER:-postgres}"` to `backup-databases.sh` and `POSTGRES_ADMIN_USER=postgres` to `backup.env`.
+- Test-first evidence for that fix: a stub assertion for `pg_dump -U postgres ...` failed first, then passed after the script change. `bash -n`, the shell harness, and remote shellcheck all passed.
+- The successful run at `16:37:36 UTC` produced `daily/account_db-20261201T163736Z.dump.age` (3957 bytes), `daily/atlas_db-20261201T163736Z.dump.age` (4607 bytes), `daily/media_db-20261201T163736Z.dump.age` (3909 bytes), and `daily/social_db-20261201T163736Z.dump.age` (3933 bytes). Journal output showed only object names, etags, MD5 values, and timestamps.
+- `verify-backup.sh` initially failed against the instance CLI with `Invalid value for '--output': 'text'`. It now uses `--output json` parsed with `python3`; a failing test for that contract was added before the fix. Remote verification returned `object: daily/social_db-20261201T163736Z.dump.age`, `bytes: 3933`, `age header ok`.
+
+**Commands used:**
+
+```sh
+ssh -i ~/.ssh/myatlas_prod deploy@145.241.233.195 'systemd-analyze verify /tmp/myatlas-backup.service /tmp/myatlas-backup.timer && printf "remote unit verify ok\n"'
+ssh -i ~/.ssh/myatlas_prod deploy@145.241.233.195 'systemctl is-enabled myatlas-backup.timer && systemctl is-active myatlas-backup.timer && systemctl list-timers myatlas-backup.timer --no-pager'
+ssh -i ~/.ssh/myatlas_prod deploy@145.241.233.195 'oci os object list --auth instance_principal --bucket-name myatlas-backups --prefix daily/ --output json' | jq -r '.data[] | [.name, (.size // ."size-in-bytes")] | @tsv'
+ssh -i ~/.ssh/myatlas_prod deploy@145.241.233.195 'cd /srv/myatlas/app && env BACKUP_BUCKET=myatlas-backups OCI_CLI_AUTH=instance_principal OCI_CLI_REGION=uk-london-1 OCI_CLI_NAMESPACE=lrfpukhbmbpq ./scripts/backup/verify-backup.sh'
+```
+
+### M6.6 — Prove backup upload and restore into a clean local database
+
+**Result:** Accepted. On `2026-12-01 UTC`, `daily/account_db-20261201T163736Z.dump.age` (3957 bytes) was downloaded on instance 1 to `/srv/myatlas/backups/account_db-20261201T163736Z.dump.age`, copied to the workstation, and restored into a clean local `postgis/postgis:18-3.6` container. RPO/RTO assumptions remain 24 hours / 1 day per ADR-0007; the restored object is from the same-day successful systemd run, well inside the RPO.
+
+- Instance 1 as `deploy`: `oci os object get --auth instance_principal --bucket-name myatlas-backups --name daily/account_db-20261201T163736Z.dump.age --file /srv/myatlas/backups/account_db-20261201T163736Z.dump.age` succeeded; the staged file mode was `664 deploy:deploy`, size `3957`, and first bytes were `age-encryption.org/v1`.
+- Workstation: `scp -i ~/.ssh/myatlas_prod deploy@145.241.233.195:/srv/myatlas/backups/account_db-20261201T163736Z.dump.age /tmp/opencode/account_db-20261201T163736Z.dump.age` succeeded.
+- Workstation prerequisites: Docker client/server `29.9.2`; `docker info` server version `29.9.2`; `age --version` returned `1.2.1` using the extracted `/tmp/opencode/age-pkg/usr/bin` because system `age` is unavailable; `docker run --rm postgis/postgis:18-3.6 postgres --version` returned `postgres (PostgreSQL) 18.6 (Debian 18.6-1.pgdg13+2)`.
+- Workstation restore command used the local-file interface required by the plan: `PATH="/tmp/opencode/age-pkg/usr/bin:$PATH" STAGING_DIR=/tmp/opencode/myatlas-restore RESTORE_CONTAINER=myatlas-restore-m6-evidence ./scripts/backup/restore-database.sh --dump /tmp/opencode/account_db-20261201T163736Z.dump.age --database account_db --private-key /tmp/opencode/myatlas-age.key`.
+- The local-file mode was added test-first: the harness first failed with exit `2` because `--dump/--database/--private-key` was unsupported, then passed after adding the interface and preserving the original source dump. Live restore output: `restore verification ok`, `account_service_marker count: 1`, `flyway_schema_history:` followed by `1|1|baseline|t`. No `role ... does not exist` error occurred; the dump was restored with `--no-owner --no-privileges`.
+- Private key material was never printed. The local key at `/tmp/opencode/myatlas-age.key` still needs offline custody and `shred -u` by the owner.
+
+**Commands used:**
+
+```sh
+ssh -i ~/.ssh/myatlas_prod deploy@145.241.233.195 'mkdir -p /srv/myatlas/backups && oci os object get --auth instance_principal --bucket-name myatlas-backups --name daily/account_db-20261201T163736Z.dump.age --file /srv/myatlas/backups/account_db-20261201T163736Z.dump.age --output json >/dev/null && stat -c "%a %U:%G %s %n" /srv/myatlas/backups/account_db-20261201T163736Z.dump.age && head -c 21 /srv/myatlas/backups/account_db-20261201T163736Z.dump.age && printf "\n"'
+scp -i ~/.ssh/myatlas_prod deploy@145.241.233.195:/srv/myatlas/backups/account_db-20261201T163736Z.dump.age /tmp/opencode/account_db-20261201T163736Z.dump.age
+docker version --format '{{.Client.Version}} {{.Server.Version}}'
+docker info --format '{{.ServerVersion}}'
+PATH="/tmp/opencode/age-pkg/usr/bin:$PATH" age --version
+docker run --rm postgis/postgis:18-3.6 postgres --version
+PATH="/tmp/opencode/age-pkg/usr/bin:$PATH" STAGING_DIR=/tmp/opencode/myatlas-restore RESTORE_CONTAINER=myatlas-restore-m6-evidence ./scripts/backup/restore-database.sh --dump /tmp/opencode/account_db-20261201T163736Z.dump.age --database account_db --private-key /tmp/opencode/myatlas-age.key
+```
