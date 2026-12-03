@@ -176,3 +176,108 @@ PATH="/tmp/opencode/age-pkg/usr/bin:$PATH" age --version
 docker run --rm postgis/postgis:18-3.6 postgres --version
 PATH="/tmp/opencode/age-pkg/usr/bin:$PATH" STAGING_DIR=/tmp/opencode/myatlas-restore RESTORE_CONTAINER=myatlas-restore-m6-evidence ./scripts/backup/restore-database.sh --dump /tmp/opencode/account_db-20261201T163736Z.dump.age --database account_db --private-key /tmp/opencode/myatlas-age.key
 ```
+
+## M7 — Observability, operational runbooks, and security checks
+
+### M7.1 — Verify Docker log rotation and Caddy access logs
+
+**Result:** Accepted. Every running container on both hosts uses `json-file` with `max-size=10m` and `max-file=3`. Caddy access logs are JSON and include request fields such as `remote_ip`, `method`, `uri`, `status`, `duration`, `resp_headers`, and `tls`.
+
+- Instance 1 containers: `account`, `caddy`, `postgres`, and `web` all reported `{"Type":"json-file","Config":{"max-file":"3","max-size":"10m"}}`.
+- Instance 2 containers: `atlas`, `media`, and `social` all reported the same log configuration.
+- Instance 1 Caddy logs showed JSON access entries, including an HTTP-to-HTTPS `308` and a successful HTTPS `200` for `myatlas.services`.
+- Instance 2 was reached from the owner workstation by ProxyJump through instance 1 using the private address `10.0.0.133`; its host key was accepted once with `StrictHostKeyChecking=accept-new`.
+
+**Commands used:**
+
+```sh
+ssh -i ~/.ssh/myatlas_prod -o ConnectTimeout=10 deploy@145.241.233.195 'cd /srv/myatlas/app && for id in $(docker compose -f infra/compose/production-instance1.yml --env-file infra/compose/.env.production ps -q); do docker inspect --format "{{index .Config.Labels \"com.docker.compose.service\"}} {{json .HostConfig.LogConfig}}" "$id"; done && docker compose -f infra/compose/production-instance1.yml --env-file infra/compose/.env.production logs --tail=5 caddy'
+ssh -i ~/.ssh/myatlas_prod -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -J deploy@145.241.233.195 deploy@10.0.0.133 'cd /srv/myatlas/app && for id in $(docker compose -f infra/compose/production-instance2.yml --env-file infra/compose/.env.production ps -q); do docker inspect --format "{{index .Config.Labels \"com.docker.compose.service\"}} {{json .HostConfig.LogConfig}}" "$id"; done'
+```
+
+### M7.2 — Update production inspection commands
+
+**Result:** Accepted. [`observability.md`](observability.md) now has a "Production inspection" section covering container state, logs, disk/resource checks, public request IDs, internal health checks, Caddy JSON logs, and backup timer logs. It states that Actuator is internal-only and blocked by Caddy, and it contains no secret values.
+
+- Public ping checks returned `200` with `X-Request-ID` UUIDs for identity, atlas, media, and social.
+- Public `/actuator/health` was checked as a blocked route; the smoke test in M7.3 records the expected `404`.
+- Instance 1 account health was verified from the Caddy container with `wget -q -O - http://account:8081/actuator/health`, returning `{"groups":["liveness","readiness"],"status":"UP"}`. The account port is intentionally not published to the host.
+- Instance 2 atlas/media/social health checks using `http://10.0.0.133:<port>/actuator/health` returned `200` for ports 8082, 8083, and 8084.
+
+### M7.3 — Smoke test
+
+**Result:** Accepted. Created executable `scripts/ops/smoke-test.sh`; `bash -n` and remote shellcheck passed. Against `https://myatlas.services`, all checks passed with exit `0`.
+
+- `https_root` returned `200`.
+- `http_to_https` returned `308` with `Location: https://myatlas.services/`.
+- `www_to_apex` returned `301` with `Location: https://myatlas.services/`.
+- All four ping endpoints returned `200` with a UUID `X-Request-ID`.
+- `/api/v1/unknown` returned `404` with `Content-Type: application/problem+json`.
+- `/actuator/health` returned `404`.
+- Web root returned `200`.
+- Negative tests returned exit `1`: `https://example.invalid` failed 10 checks and `https://myatlas.services/wrong` failed 7 checks.
+- The first passing production smoke test establishes the HSTS stable-period start time as `2026-12-02T14:37:44Z`.
+
+**Commands used:**
+
+```sh
+./scripts/ops/smoke-test.sh https://myatlas.services
+./scripts/ops/smoke-test.sh https://example.invalid
+./scripts/ops/smoke-test.sh https://myatlas.services/wrong
+```
+
+### M7.4 — Public port checker
+
+**Result:** Accepted. Created executable `scripts/ops/check-public-ports.sh`; `bash -n` and remote shellcheck passed. Run from the owner workstation with SSH expected open from the current network, all checks passed with exit `0`.
+
+- Ports `443`, `80`, and `22` were `open` as expected.
+- Ports `3000`, `5432`, `8080`, `8081`, `8082`, `8083`, and `8084` were `closed` from the public network.
+- The script exits non-zero when any expected-open port is closed or any forbidden port is open.
+
+**Commands used:**
+
+```sh
+./scripts/ops/check-public-ports.sh myatlas.services --ssh-expected open
+```
+
+### M7.5 — Security checks and HSTS stable period
+
+**Result:** In progress. All non-HSTS checks passed. HSTS has **not** been added yet because the required 24-hour stable period started at `2026-12-02T14:37:44Z` and has not elapsed.
+
+- SSH on both hosts: `permitrootlogin no` and `passwordauthentication no`.
+- UFW on instance 1 is active with default incoming deny; allowed inbound rules are SSH only from `85.246.98.74`, HTTP/HTTPS from anywhere, and PostgreSQL `5432` only from instance 2 `10.0.0.133`.
+- UFW on instance 2 is active with default incoming deny; allowed inbound rules are SSH from `85.246.98.74` and instance 1 `10.0.0.237`, plus `8082:8084` only from instance 1.
+- `DOCKER-USER` on instance 1 accepts `5432` only from `10.0.0.133`, accepts outbound `8082:8084` only to `10.0.0.133`, and drops `5432`, `3000`, `8080`, and `8081:8084`.
+- `DOCKER-USER` on instance 2 accepts `8082:8084` only from `10.0.0.237`, accepts outbound `5432` only to `10.0.0.237`, and drops the same forbidden port ranges.
+- Public checks: `/actuator/health` returned `404`; `/api/v1/unknown` returned `404 application/problem+json`; TLS issuer is `C=US, O=Let's Encrypt, CN=YE1`, valid `Nov 25 13:48:23 2026 GMT` through `Feb 23 13:48:22 2027 GMT`.
+- Pre-HSTS check: `curl -sI https://myatlas.services | grep -i strict-transport-security` printed nothing and exited `1`.
+- Secrets: `/srv/myatlas/app/infra/compose/.env.production` and `/etc/myatlas/backup.env` are mode `600 deploy:deploy`; `/etc/myatlas/age.pub` is mode `644 root:root`; `.env.production` is git-ignored; no private age key exists on instance 1.
+- The final stable-period smoke test, UTC end timestamp, HSTS Caddy change, and post-HSTS smoke test are still pending.
+- M7.6 external uptime monitor is **not configured**. Instead, the M7.5 stable-period cadence is a local hourly cron at minute 17 that runs `./scripts/ops/smoke-test.sh https://myatlas.services` and appends timestamped output to `/tmp/opencode/myatlas-smoke-24h.log`. A one-shot final run is scheduled for `2026-12-03T14:40Z`, after the 24-hour point, logging to `/tmp/opencode/myatlas-smoke-final.log`. The baseline production run passed with exit `0`. Remove both cron entries after the final run.
+
+**Commands used:**
+
+```sh
+ssh -i ~/.ssh/myatlas_prod deploy@145.241.233.195 'sudo sshd -T | grep -E "passwordauthentication|permitrootlogin"; sudo ufw status verbose; sudo iptables -S DOCKER-USER'
+ssh -i ~/.ssh/myatlas_prod -J deploy@145.241.233.195 deploy@10.0.0.133 'sudo sshd -T | grep -E "passwordauthentication|permitrootlogin"; sudo ufw status verbose; sudo iptables -S DOCKER-USER'
+curl -sS -o /dev/null -w "actuator=%{http_code}\n" https://myatlas.services/actuator/health
+curl -sS -D /tmp/opencode/security-unknown-headers -o /tmp/opencode/security-unknown-body -w "unknown_api=%{http_code}\n" https://myatlas.services/api/v1/unknown
+openssl s_client -connect myatlas.services:443 -servername myatlas.services </dev/null 2>/dev/null | openssl x509 -noout -issuer -dates
+curl -sI https://myatlas.services | grep -i strict-transport-security
+ssh -i ~/.ssh/myatlas_prod deploy@145.241.233.195 'stat -c "%a %U:%G %n" /srv/myatlas/app/infra/compose/.env.production /etc/myatlas/backup.env /etc/myatlas/age.pub && git -C /srv/myatlas/app check-ignore -v infra/compose/.env.production && test ! -e /etc/myatlas/age.key && printf "no_private_key_on_instance\n"'
+```
+
+### M7.6 — Optional uptime monitor
+
+**Result:** Not configured. The owner chose a local hourly cron cadence for the M7.5 stable period instead of an external uptime monitor. The cron entries and log paths are recorded under M7.5.
+
+### M7.7 — Runbook coverage
+
+**Result:** Accepted. The runbook now has the three new M7 failure sections and the existing sections through M7. The "Currently covered" list identifies the owning milestone for each section and explicitly leaves capacity/idle-instance work to M8.2.
+
+- `TLS renewal failure` covers symptoms, certificate/DNS/port/smoke checks, Caddy ACME logs, safe recovery, rate-limit caution, and escalation without deleting `caddy-data`.
+- `Disk pressure and Docker cleanup` covers boot versus `/srv/myatlas` volume checks, Docker accounting, log-rotation verification, safe pruning, explicit warnings against removing live volumes, and escalation thresholds.
+- `SSH/UFW lockout recovery` covers current owner IP discovery, OCI console connection, preserving HTTP/HTTPS and private VPC rules, testing a second SSH session before removing old rules, OCI security-list placeholders, and post-recovery smoke/port checks.
+- Existing owned sections: TLS probe and rollback (M3.3), split deployment (M4.9), Email outage (M5.4), Restore DB/Backup failure/Encryption key loss/Object Storage quota (M6.7).
+- M7.2 "Production inspection" is in [`observability.md`](observability.md), as required by M7.2, and is not duplicated in the runbook.
+- `git diff --check` passed for the documentation changes.

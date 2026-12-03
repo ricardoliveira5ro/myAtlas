@@ -7,7 +7,14 @@ procedures and recovery steps. Sections are added as milestones complete.
 Currently covered:
 
 - TLS probe and rollback (M3.3)
-- Split production deployment and verification (M4.4–M4.9)
+- Split production deployment and verification (M4.9)
+- Email outage (M5.4)
+- Restore DB, backup failure, encryption key loss, and Object Storage/quota pressure (M6.7)
+- TLS renewal failure (M7.7)
+- Disk pressure and Docker cleanup (M7.7)
+- SSH/UFW lockout recovery (M7.7)
+
+Capacity and idle-instance follow-up belongs to M8.2 and is not covered here yet.
 
 ## TLS probe and rollback
 
@@ -168,7 +175,82 @@ production issuance in M4.
 Record the commands and their outputs in
 `docs/operations/stage-2-verification.md` as evidence for M3.2 and M3.3.
 
-### Split production deployment (M4)
+## TLS renewal failure
+
+Caddy manages the public certificates for `myatlas.services` and
+`www.myatlas.services` through ACME and stores them in the `caddy-data` volume.
+The current certificates are valid through February 2027, but a renewal failure
+still needs action before expiry.
+
+### Symptoms
+
+- Browsers or the smoke test report a certificate warning or expiry.
+- `openssl s_client` shows an expired or soon-to-expire certificate.
+- Caddy logs contain ACME, challenge, authorization, or certificate errors.
+
+### Checks
+
+1. Inspect both certificates from the owner workstation:
+
+   ```sh
+   openssl s_client -connect myatlas.services:443 -servername myatlas.services </dev/null 2>/dev/null | openssl x509 -noout -issuer -dates -ext subjectAltName
+   openssl s_client -connect myatlas.services:443 -servername www.myatlas.services </dev/null 2>/dev/null | openssl x509 -noout -issuer -dates -ext subjectAltName
+   ```
+
+   Expected: Let's Encrypt issuer, separate apex and `www` certificates with the
+   matching SAN, and `notAfter` in the future.
+2. Confirm DNS still points at the reserved public IP:
+
+   ```sh
+   dig +short @1.1.1.1 myatlas.services A
+   dig +short @1.1.1.1 www.myatlas.services A
+   ```
+
+   Expected: both return `145.241.233.195`.
+3. Confirm the public edge is reachable from outside:
+
+   ```sh
+   ./scripts/ops/check-public-ports.sh myatlas.services --ssh-expected open
+   ./scripts/ops/smoke-test.sh https://myatlas.services
+   ```
+
+4. Inspect recent Caddy ACME activity on instance 1:
+
+   ```sh
+   cd /srv/myatlas/app
+   docker compose -f infra/compose/production-instance1.yml --env-file infra/compose/.env.production logs --since 24h caddy | grep -Ei 'acme|challenge|certificate|tls|error'
+   ```
+
+5. Check Let's Encrypt rate-limit status before retrying repeatedly. Do not loop
+   certificate requests while troubleshooting.
+
+### Recovery
+
+1. Fix DNS, security-list, UFW, or `DOCKER-USER` problems using the chain in
+   "TLS probe and rollback". Do not remove the Caddy data volume or existing
+   certificates.
+2. If production ACME retries are rate-limited, validate the challenge flow
+   with the staging ACME endpoint in a temporary probe as described in
+   "TLS probe and rollback". Do not point production Caddy at staging, and do
+   not repeatedly request production certificates while troubleshooting.
+3. If Caddy is running but has not retried, restart only Caddy:
+
+   ```sh
+   cd /srv/myatlas/app
+   docker compose -f infra/compose/production-instance1.yml --env-file infra/compose/.env.production restart caddy
+   ```
+
+4. Re-run both `openssl` checks and the smoke test. Record the certificate dates
+   and Caddy log excerpt in `docs/operations/stage-2-verification.md`.
+
+### Escalation
+
+If the certificate is within 7 days of expiry and renewal still fails, escalate
+to the owner with the DNS answer, public-port result, Caddy error excerpt, and
+Let's Encrypt rate-limit status. Do not disable TLS, serve HTTP-only, or delete
+`caddy-data` as a workaround.
+
+## Split production deployment (M4)
 
 Instance 1 owns Postgres, account, web, and the public Caddy edge. Instance 2
 owns atlas, media, and social; those ports are private and reachable only from
@@ -566,7 +648,16 @@ Report key loss immediately as a loss-of-backups incident. The RPO/RTO values in
    ```
 
    Expected: `delete-daily-after-7-days` (`7`, `DAYS`, `daily/`) and `delete-weekly-after-28-days` (`28`, `DAYS`, `weekly/`).
-3. Check instance staging disk:
+3. Check bucket size and object count:
+
+   ```sh
+   oci os bucket get --bucket-name myatlas-backups --fields approximateSize,approximateCount --output json | jq -r '.data | [."approximate-size", ."approximate-count"] | @tsv'
+   ```
+
+   If the instance principal cannot read bucket metadata, run the same command
+   from OCI Cloud Shell with a profile that can read the bucket. Expected:
+   `approximate-size` in bytes is below `20 * 1024^3` (21,474,836,480 bytes).
+4. Check instance staging disk:
 
    ```sh
    df -h /srv/myatlas/backups /var/tmp
@@ -576,4 +667,185 @@ Report key loss immediately as a loss-of-backups incident. The RPO/RTO values in
 
 ### Escalation
 
-Do not delete recent backups or broaden lifecycle rules without owner approval. If quota is exhausted, confirm the newest verified restore point first, then escalate to the owner for a temporary retention change or quota increase.
+Stop non-essential uploads. In Stage 2 the nightly backups are essential; in Stage 5, pause media uploads. Do not delete recent backups or broaden lifecycle rules without owner approval. If quota is exhausted, confirm the newest verified restore point first, then escalate to the owner for a temporary retention change or quota increase.
+
+## Disk pressure and Docker cleanup
+
+Instance 1 runs the OS and Docker images on the boot volume (`/dev/sda1`) and
+`/srv/myatlas` on a separate block volume (`/dev/sdb`). `/srv/myatlas/backups`
+is on the `/srv/myatlas` volume, not a separate mount. Docker log rotation is
+configured at `max-size=10m` and `max-file=3`; do not treat log growth as the
+first explanation without checking.
+
+### Symptoms
+
+- `df` reports high use on `/` or `/srv/myatlas`.
+- Container starts, image pulls, builds, or deploys fail with "no space left on
+  device".
+- `/srv/myatlas/backups` fills during staging.
+- Docker reports large reclaimable image or build-cache size.
+
+### Checks
+
+1. Check free space and the filesystem layout:
+
+   ```sh
+   df -h / /srv/myatlas /var/lib/docker /srv/myatlas/backups
+   findmnt /srv/myatlas
+   ```
+
+   Expected: the boot-time mount check shows `/srv/myatlas` on the separate
+   block volume (`/dev/sdb`, `ext4`), and the mount has adequate free space for
+   images, deployment artifacts, and backup staging.
+2. Check Docker's own accounting:
+
+   ```sh
+   docker system df -v
+   docker image ls
+   docker volume ls
+   ```
+
+3. Confirm log rotation is still applied to every running container:
+
+   ```sh
+   cd /srv/myatlas/app
+   for id in $(docker compose -f infra/compose/production-instance1.yml --env-file infra/compose/.env.production ps -q); do docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}} {{json .HostConfig.LogConfig}}' "$id"; done
+   ```
+
+   Expected: `json-file` with `max-size=10m` and `max-file=3`.
+4. Check journal and staging usage:
+
+   ```sh
+   sudo journalctl --disk-usage
+   du -sh /srv/myatlas/backups /srv/myatlas/app 2>/dev/null
+   ```
+
+### Cleanup
+
+1. Remove dangling images and unused build cache only after confirming no deploy
+   or backup is running:
+
+   ```sh
+   docker image prune
+   docker builder prune
+   ```
+
+2. If broader `docker system prune` guidance is needed, run it only without
+   `--volumes` and only after confirming no stopped container, image, or network
+   is needed for rollback. Do **not** run `docker system prune --volumes`,
+   `docker volume prune`, or `docker system prune -a` as routine cleanup. The
+   Caddy, Postgres, and application volumes hold live or recovery-critical data.
+3. If journald is large, retain at least 7 days and vacuum only older entries:
+
+   ```sh
+   sudo journalctl --vacuum-time=7d
+   ```
+
+4. Recheck `df -h` and `docker system df` after cleanup.
+
+### Escalation
+
+If `/srv/myatlas` is above 85% or the boot volume is above 85% after safe
+cleanup, stop deploying and escalate to the owner. Do not delete volumes,
+databases, recent backups, or the latest verified restore point to make space.
+
+## SSH/UFW lockout recovery
+
+A workstation IP change or firewall edit can lock out SSH while the service
+stays up. Never close the last working SSH session until a second session has
+been tested successfully.
+
+### Symptoms
+
+- SSH times out or is refused from the owner workstation.
+- UFW or OCI security lists no longer include the current owner IP.
+- Instance 2 is unreachable through instance 1's private network path.
+
+### Recovery
+
+#### Context 1 — Discover the owner IP on the owner workstation
+
+Run this on the owner workstation, not on either host and not in OCI Cloud
+Shell. The hosts and Cloud Shell return their own egress IPs:
+
+```sh
+curl -4 ifconfig.me
+```
+
+Record the output as `<OWNER_IP>`. Never use the OCI Cloud Shell egress IP for
+the SSH allow rule.
+
+#### Context 2 — Restore access from the OCI Console and OCI Cloud Shell
+
+1. Open the OCI Console and use the instance console connection:
+   `Compute` → `Instances` → `myatlas-prod-01` → `Console connection` →
+   `Create local connection`. This path does not depend on SSH, UFW, or
+   `DOCKER-USER`.
+2. In the console session, allow SSH from the workstation-discovered
+   `<OWNER_IP>` and inspect the rule numbers:
+
+   ```sh
+   sudo ufw allow from <OWNER_IP> to any port 22 proto tcp
+   sudo ufw status numbered
+   ```
+
+3. Keep the console session open. From the owner workstation, test a new SSH
+   session before any other change:
+
+   ```sh
+   ssh -i <SSH_PRIVATE_KEY_PATH> deploy@<RESERVED_PUBLIC_IP> 'hostname'
+   ```
+
+   Record that this second-terminal login succeeds after the rule change. Only
+   then delete a stale owner-IP rule. Preserve the existing HTTP/HTTPS rules and
+   the VCN-internal PostgreSQL and `8082:8084` rules.
+4. If the OCI security list also needs correction, run the CLI update in OCI
+   Cloud Shell. Use the workstation result as `<OWNER_IP>/32` and preserve the
+   existing `80`/`443` and VCN-internal `5432` rules; dropping the `5432` rule
+   breaks instance 2. Capture the current rules first:
+
+   ```sh
+   oci network security-list get --security-list-id <PUBLIC_SECURITY_LIST_OCID> --output json > security-list-before.json
+   ```
+
+5. Write the replacement ingress rules. Replace `<OWNER_IP>`,
+   `<INST1_PRIVATE_IP>`, and `<INST2_PRIVATE_IP>` with the existing values:
+
+   ```sh
+   cat > /tmp/myatlas-ingress.json <<'EOF'
+   [
+     {"source":"<OWNER_IP>/32","protocol":"6","tcpOptions":{"destinationPortRange":{"min":22,"max":22}}},
+     {"source":"0.0.0.0/0","protocol":"6","tcpOptions":{"destinationPortRange":{"min":80,"max":80}}},
+     {"source":"0.0.0.0/0","protocol":"6","tcpOptions":{"destinationPortRange":{"min":443,"max":443}}},
+     {"source":"<INST2_PRIVATE_IP>/32","protocol":"6","tcpOptions":{"destinationPortRange":{"min":5432,"max":5432}}},
+     {"source":"<INST1_PRIVATE_IP>/32","protocol":"6","tcpOptions":{"destinationPortRange":{"min":22,"max":22}}},
+     {"source":"<INST1_PRIVATE_IP>/32","protocol":"6","tcpOptions":{"destinationPortRange":{"min":8082,"max":8084}}}
+   ]
+   EOF
+   oci network security-list update --security-list-id <PUBLIC_SECURITY_LIST_OCID> --ingress-security-rules file:///tmp/myatlas-ingress.json
+   ```
+
+6. From the owner workstation, re-test SSH and record the successful
+   second-terminal login before making any other change:
+
+   ```sh
+   ssh -i <SSH_PRIVATE_KEY_PATH> deploy@<RESERVED_PUBLIC_IP> 'hostname'
+   ```
+
+7. If instance 2 is affected, repeat the console recovery on instance 2 and
+   preserve SSH from instance 1 `10.0.0.237`, plus `8082:8084` only from
+   `10.0.0.237`.
+8. After SSH works from the second terminal, verify the public surface and
+   internal path:
+
+   ```sh
+   ./scripts/ops/check-public-ports.sh myatlas.services --ssh-expected open
+   ./scripts/ops/smoke-test.sh https://myatlas.services
+   ```
+
+### Escalation
+
+If the OCI console connection also fails, escalate to the owner with the
+instance OCID, current owner IP, last working SSH command, and the exact UFW or
+security-list change. Do not disable UFW permanently or open unrestricted
+SSH/database/application ports to restore access.
