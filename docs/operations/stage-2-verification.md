@@ -242,7 +242,7 @@ ssh -i ~/.ssh/myatlas_prod -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-
 
 ### M7.5 — Security checks and HSTS stable period
 
-**Result:** In progress. All non-HSTS checks passed. HSTS has **not** been added yet because the instance-side 24-hour stable period started at `2026-12-05T14:19:29Z` and has not elapsed.
+**Result:** In progress. All non-HSTS checks passed. HSTS has **not** been added yet because the instance-side 24-hour stable period restarted at `2026-12-05T15:05:06Z` after the M8.6 reboot verification. The earlier `14:19:29Z` window was invalidated by the planned reboots. The new period has not elapsed.
 
 - SSH on both hosts: `permitrootlogin no` and `passwordauthentication no`.
 - UFW on instance 1 is active with default incoming deny; allowed inbound rules are SSH only from `85.246.98.74`, HTTP/HTTPS from anywhere, and PostgreSQL `5432` only from instance 2 `10.0.0.133`.
@@ -253,7 +253,7 @@ ssh -i ~/.ssh/myatlas_prod -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-
 - Pre-HSTS check: `curl -sI https://myatlas.services | grep -i strict-transport-security` printed nothing and exited `1`.
 - Secrets: `/srv/myatlas/app/infra/compose/.env.production` and `/etc/myatlas/backup.env` are mode `600 deploy:deploy`; `/etc/myatlas/age.pub` is mode `644 root:root`; `.env.production` is git-ignored; no private age key exists on instance 1.
 - The final stable-period smoke test, UTC end timestamp, HSTS Caddy change, and post-HSTS smoke test are still pending.
-- M7.6 external uptime monitor is **not configured**. Instead, the M7.5 stable-period cadence is now an instance-side hourly cron on instance 1 at minute 17 that runs `/srv/myatlas/bin/smoke-test.sh https://myatlas.services` and appends timestamped output to `/srv/myatlas/smoke-24h-instance.log`. A one-shot final run is scheduled for `2026-12-06T14:30Z`, after the 24-hour point, logging to `/srv/myatlas/smoke-final-instance.log`. The script was copied to `/srv/myatlas/bin/smoke-test.sh`, the instance baseline production run passed with exit `0`, and the local workstation cron entries were removed. The earlier `/tmp/opencode` logs were cleared, the second window had unescaped cron `%` characters, and the third window had a workstation sleep gap, so none can be used as continuous evidence. Remove the instance cron entries after the final run.
+- M7.6 external uptime monitor is **not configured**. Instead, the M7.5 stable-period cadence is an instance-side hourly cron on instance 1 at minute 17 that runs `/srv/myatlas/bin/smoke-test.sh https://myatlas.services` and appends timestamped output to `/srv/myatlas/smoke-24h-instance.log`. The one-shot final run is now scheduled for `2026-12-06T15:30Z`, after the restarted 24-hour point, logging to `/srv/myatlas/smoke-final-instance.log`. The new-window baseline at `2026-12-05T15:05:06Z` passed with exit `0`; the prior logs were rotated to `smoke-24h-instance.log.pre-reset-<timestamp>` and `smoke-final-instance.log.pre-reset-<timestamp>`. The script was copied to `/srv/myatlas/bin/smoke-test.sh`, the earlier instance baseline production run passed with exit `0`, and the local workstation cron entries were removed. Earlier `/tmp/opencode` logs were cleared, the second window had unescaped cron `%` characters, and the third window had a workstation sleep gap, so none can be used as continuous evidence. Remove the instance cron entries after the final run.
 
 **Commands used:**
 
@@ -311,3 +311,32 @@ ssh -i ~/.ssh/myatlas_prod deploy@145.241.233.195 'stat -c "%a %U:%G %n" /srv/my
 ### M8.5 — Roadmap and cross-references
 
 **Result:** Accepted. [`ROADMAP.md`](../ROADMAP.md) §7 now matches the deployed two-host `VM.Standard.E2.1.Micro` AMD64 topology, points to the private backup bucket instead of the Stage 5 media ledger, and explicitly defers the media storage/request-budget exhaustion check to Stage 5. [`observability.md`](observability.md) already contains the production inspection commands from M7.2. [`CONTRIBUTING.md`](../../CONTRIBUTING.md) and [`AGENTS.md`](../../AGENTS.md) now point to [`runbook.md`](runbook.md) for production deployment, recovery, and inspection.
+
+### M8.6 — Reboot recovery
+
+**Result:** Accepted with a timing deviation. Both hosts rebooted, recovered without manual intervention, and passed the smoke test. Instance 2 exceeded the 5-minute expected startup target on two consecutive cold boots.
+
+- Instance 1: system boot `2026-12-05 14:38 UTC`; `findmnt /srv/myatlas` showed `/dev/sdb ext4`; all Compose services reached `healthy`; smoke test passed after about 130 seconds of retrying after SSH returned.
+- Instance 2 first reboot: boot `14:43 UTC`; atlas healthy `14:50:05 UTC`; smoke passed after recovery. Second reboot: command issued `14:52:12 UTC`, SSH returned `14:53:30 UTC`, atlas healthy `14:59:59 UTC`, smoke passed `15:00:26 UTC` (494 seconds from reboot). The first run took 467 seconds.
+- Deviation: the plan expected the smoke test within 5 minutes; instance 2 took 7–8 minutes on both runs. The acceptance condition still held: the stack recovered without manual intervention and the smoke test passed.
+- Cause evidence: the 1 GB host cold-starts three JVMs concurrently. During startup the load average was 10.82, swap in use was 529 MiB, and `AtlasApplication` took 331.6 seconds to start. `dmesg` showed no OOM kill and the containers reported healthy, so this is resource contention rather than a crash loop.
+- Caddy reused its persisted certificate and served HTTPS after both reboots; no certificate reissue or manual Compose action was needed.
+
+**Commands used:**
+
+```sh
+ssh -i ~/.ssh/myatlas_prod deploy@145.241.233.195 'sudo systemctl reboot'
+ssh -i ~/.ssh/myatlas_prod -J deploy@145.241.233.195 deploy@10.0.0.133 'sudo systemctl reboot'
+ssh -i ~/.ssh/myatlas_prod deploy@145.241.233.195 'findmnt /srv/myatlas; cd /srv/myatlas/app && docker compose -f infra/compose/production-instance1.yml --env-file infra/compose/.env.production ps'
+ssh -i ~/.ssh/myatlas_prod -J deploy@145.241.233.195 deploy@10.0.0.133 'cd /srv/myatlas/app && docker compose -f infra/compose/production-instance2.yml --env-file infra/compose/.env.production ps'
+./scripts/ops/smoke-test.sh https://myatlas.services
+```
+
+### M8.7 — Operational runbook consolidation
+
+**Result:** Accepted. [`runbook.md`](runbook.md) now starts with a section-ownership table that maps each required procedure to exactly one owning task. Production inspection is explicitly located in [`observability.md`](observability.md) and is not duplicated.
+
+- TLS probe and rollback (M3.3), split deployment and verification (M4.9), email outage (M5.4), restore/backup/encryption/Object Storage (M6.7), TLS renewal/disk pressure/SSH lockout (M7.7), and capacity/idle reclamation (M8.2) each have one owner.
+- Added a `Security model` entry stating that `deploy` in the `docker` group is root-equivalent and the `deploy` SSH key is highly privileged.
+- Added explicit SSH/UFW check steps before recovery, including current owner-IP discovery, reachability, instance-state confirmation, and non-destructive rule inspection.
+- Verified the disk-pressure section includes the boot-time `findmnt /srv/myatlas` check and the SSH/UFW section includes OCI Console console-connection and OCI Cloud Shell recovery commands.

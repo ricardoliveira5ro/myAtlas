@@ -4,20 +4,20 @@ Stage 2 deployment is human-guided. The authoritative task sequence is
 `docs/planning/stage-2-deployment-plan.md`; this runbook holds the operational
 procedures and recovery steps. Sections are added as milestones complete.
 
-Currently covered:
+## Section ownership
 
-- TLS probe and rollback (M3.3)
-- Split production deployment and verification (M4.9)
-- Email outage (M5.4)
-- Restore DB, backup failure, encryption key loss, and Object Storage/quota pressure (M6.7)
-- TLS renewal failure (M7.7)
-- Disk pressure and Docker cleanup (M7.7)
-- SSH/UFW lockout recovery (M7.7)
-- UK South capacity failure (M8.2)
-- Idle-instance reclamation recovery (M8.2)
+| Runbook section | Owning task |
+| --- | --- |
+| TLS probe and rollback | M3.3 |
+| Split production deployment: first deploy, update deploy, restart, rollback image tag, cross-host firewall, verification evidence | M4.9 |
+| Email outage | M5.4 |
+| Restore DB, backup failure, encryption key loss, Object Storage/quota pressure | M6.7 |
+| Production inspection | M7.2 in [`observability.md`](observability.md); not duplicated here |
+| TLS renewal failure, disk pressure and Docker cleanup, SSH/UFW lockout recovery | M7.7 |
+| UK South capacity failure, idle-instance reclamation recovery | M8.2 |
+| Security model in the split deployment section | M8.7 |
 
-All Stage 2 operational sections listed above are now covered. M8.7 consolidates
-and verifies them.
+Every failure and recovery section has symptoms, checks, exact commands, expected output, and escalation. Procedure sections include preconditions, exact commands, expected output, and the rollback or escalation path appropriate to the operation.
 
 ## TLS probe and rollback
 
@@ -260,6 +260,16 @@ owns atlas, media, and social; those ports are private and reachable only from
 instance 1's Caddy over the OCI private network. The authoritative task order is
 `docs/planning/stage-2-deployment-plan.md`; this section holds the repeatable
 operational path and the fixes found during the first deploy.
+
+#### Security model
+
+`deploy` is in the `docker` group on both hosts. Docker group membership is
+root-equivalent: a member can run containers with host mounts, privileged
+options, or host networking and can therefore become root. The `deploy` SSH
+private key is therefore highly privileged and must stay mode `600` in offline
+or protected custody, never be pasted into tickets or chat, and never be copied
+to a host. Use the key only from the owner workstation, keep `sudo` commands
+explicit in the runbook, and treat any exposure as a host-compromise incident.
 
 All five service images are pinned by `IMAGE_TAG` in `.env.production`. Caddy and
 PostGIS are pinned by digest in the Compose files. Pulling those dependencies by
@@ -763,6 +773,32 @@ been tested successfully.
 - SSH times out or is refused from the owner workstation.
 - UFW or OCI security lists no longer include the current owner IP.
 - Instance 2 is unreachable through instance 1's private network path.
+
+### Checks
+
+1. From the owner workstation, confirm the current public egress IP and TCP
+   reachability:
+
+   ```sh
+   curl -4 ifconfig.me
+   nc -vz -w 5 145.241.233.195 22
+   ```
+
+   Expected: the IP differs from the UFW/security-list allow rule, or TCP `22`
+   times out or is refused.
+2. In the OCI Console, confirm `myatlas-prod-01` and `myatlas-prod-02` are
+   `RUNNING`. A stopped or terminated instance is an instance-recovery problem,
+   not an SSH lockout.
+3. Keep an existing session open if one is still available, and inspect the
+   active rules without flushing them:
+
+   ```sh
+   sudo ufw status numbered
+   sudo iptables -S DOCKER-USER
+   ```
+
+   Expected: the missing current owner IP or a stale rule is visible. Do not
+   run `ufw reset`, flush `DOCKER-USER`, or delete the last working SSH rule.
 
 ### Recovery
 
