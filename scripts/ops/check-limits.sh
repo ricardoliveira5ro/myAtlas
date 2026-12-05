@@ -83,21 +83,25 @@ fetch() {
 	if ! "$@" > "$output" 2> "$tmp_dir/error"; then
 		printf 'FAIL %s query failed\n' "$label" >&2
 		cat "$tmp_dir/error" >&2
+		cat "$output" >&2
 		exit 1
 	fi
 }
 
 fetch "instances" "$tmp_dir/instances.json" \
-	oci compute instance list --compartment-id "$compartment_id" --output json
+	oci compute instance list --compartment-id "$compartment_id" --all --output json
 fetch "boot volumes" "$tmp_dir/boot-volumes.json" \
-	oci bv boot-volume list --compartment-id "$compartment_id" --availability-domain "$ad_name" --output json
+	oci bv boot-volume list --compartment-id "$compartment_id" --availability-domain "$ad_name" --all --output json
 fetch "boot volume attachments" "$tmp_dir/boot-attachments.json" \
-	oci compute boot-volume-attachment list --compartment-id "$compartment_id" --availability-domain "$ad_name" --output json
+	oci compute boot-volume-attachment list --compartment-id "$compartment_id" --availability-domain "$ad_name" --all --output json
 fetch "block volumes" "$tmp_dir/block-volumes.json" \
-	oci bv volume list --compartment-id "$compartment_id" --output json
-fetch "public IPs" "$tmp_dir/public-ips.json" \
-	oci network public-ip list --compartment-id "$compartment_id" --scope REGION --output json
-bucket_command=(oci os bucket get --bucket-name "$bucket_name" --fields "approximateSize,approximateCount" --output json)
+	oci bv volume list --compartment-id "$compartment_id" --all --output json
+fetch "regional public IPs" "$tmp_dir/public-ips-region.json" \
+	oci network public-ip list --compartment-id "$compartment_id" --scope REGION --all --output json
+fetch "availability-domain public IPs" "$tmp_dir/public-ips-ad.json" \
+	oci network public-ip list --compartment-id "$compartment_id" --scope AVAILABILITY_DOMAIN --availability-domain "$ad_name" --all --output json
+jq -s '{data: ((.[0].data + .[1].data) | unique_by(.id // .["ip-address"]))}' "$tmp_dir/public-ips-region.json" "$tmp_dir/public-ips-ad.json" > "$tmp_dir/public-ips.json"
+bucket_command=(oci os bucket get --bucket-name "$bucket_name" --fields approximateSize --fields approximateCount --output json)
 if [[ -n "$namespace_name" ]]; then
 	bucket_command+=(--namespace-name "$namespace_name")
 fi

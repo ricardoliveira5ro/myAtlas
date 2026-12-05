@@ -286,17 +286,55 @@ ssh -i ~/.ssh/myatlas_prod deploy@145.241.233.195 'stat -c "%a %U:%G %n" /srv/my
 
 ### M8.1 — Limits checker
 
-**Result:** Pending production run. `scripts/ops/check-limits.sh` exists and is executable. It accepts `--compartment-id`/`--availability-domain` or `COMPARTMENT_OCID`/`AD_NAME`, inventories instances, boot volumes, boot-volume attachments, block volumes, reserved and ephemeral public IPs, and the `myatlas-backups` bucket, and exits non-zero on a cap breach or orphaned boot volume. It uses the caller's OCI CLI profile and does not pass `--auth instance_principal`.
+**Result:** Accepted. `scripts/ops/check-limits.sh` ran successfully from OCI Cloud Shell against the real tenancy on `2026-12-05`.
 
 - Validated with `bash -n`, remote `shellcheck`, and fake-OCI fixtures for the passing case plus orphan, paid-shape, storage-cap, and bucket-cap failures.
-- The real tenancy run from OCI Cloud Shell or a workstation OCI CLI profile is still required. No `oci os bucket get` production output has been captured yet, so this task is not closed.
+- The real tenancy run found and fixed two script bugs:
+  - `oci os bucket get` rejects comma-separated `--fields`; the working form is repeated flags: `--fields approximateSize --fields approximateCount`.
+  - `oci network public-ip list --scope REGION` omits instance 2's ephemeral IP because it is `AVAILABILITY_DOMAIN` scoped and the list is paginated. The script now queries both scopes with `--all` and deduplicates the merged result.
 
-**Command to run:**
+**Command used:**
 
 ```sh
-./scripts/ops/check-limits.sh \
-  --compartment-id <COMPARTMENT_OCID> \
-  --availability-domain <AD_NAME>
+~/check-limits.sh --compartment-id "ocid1.compartment.oc1..aaaaaaaan66r2izq4jkjemeopqzja5on2y2gx675pikzx4ptv3sg3ckz7k6a" --availability-domain 'REMC:UK-LONDON-1-AD-1' --namespace-name lrfpukhbmbpq
+```
+
+**Output:**
+
+```text
+Compartment: ocid1.compartment.oc1..aaaaaaaan66r2izq4jkjemeopqzja5on2y2gx675pikzx4ptv3sg3ckz7k6a
+Availability domain: REMC:UK-LONDON-1-AD-1
+
+Instances:
+  myatlas-prod-01 shape=VM.Standard.E2.1.Micro state=RUNNING ocpus=1.0 memory_gb=1.0
+  myatlas-prod-02 shape=VM.Standard.E2.1.Micro state=RUNNING ocpus=1.0 memory_gb=1.0
+
+Boot volumes:
+  myatlas-prod-01 (Boot Volume) size_gb=47 state=AVAILABLE
+  myatlas-prod-02 (Boot Volume) size_gb=47 state=AVAILABLE
+
+Block volumes:
+  myatlas-data size_gb=50 state=AVAILABLE
+
+Public IPs:
+  140.238.94.72 lifetime=EPHEMERAL assigned_entity=ocid1.privateip.oc1.uk-london-1.abwgiljtgzhtgburmoyuqo2p3x7wdrttulyqjsdghqibyikes467sc7ifxvq
+  145.241.233.195 lifetime=RESERVED assigned_entity=ocid1.privateip.oc1.uk-london-1.abwgiljtpdnxdga772jovvip6ugsuudramzilfjqo7nlp2rcnvgd4yodye2q
+PASS instances: 2/2
+PASS instance shapes and state: E2.1.Micro at 1 OCPU / 1 GB, RUNNING
+PASS boot volumes: 2/2
+PASS block volumes: 1/1
+PASS block storage: 144 GB/200 GB
+PASS boot volumes: no orphans
+PASS reserved public IPs: 1/1
+PASS ephemeral public IPs: 1/1
+PASS reserved public IPs: attached
+
+Backup bucket: myatlas-backups
+Bucket approximate-size bytes: 82030
+Bucket approximate-count: 20
+PASS bucket usage: 82030/21474836480 bytes
+
+All limit checks passed.
 ```
 
 ### M8.2 — Capacity and idle-reclamation monitoring

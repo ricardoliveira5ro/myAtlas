@@ -1228,12 +1228,13 @@ Acceptance (M2 overall): both hosts have Docker/Compose/age/jq/oci-cli/shellchec
     The script also supports `COMPARTMENT_OCID=<COMPARTMENT_OCID> AD_NAME=<AD_NAME> ./scripts/ops/check-limits.sh`.
   - **Commands inside the script (using the supplied values):**
     ```sh
-    oci compute instance list --compartment-id "$COMPARTMENT_OCID"
-    oci bv boot-volume list --compartment-id "$COMPARTMENT_OCID" --availability-domain "$AD_NAME"
-    oci bv volume list --compartment-id "$COMPARTMENT_OCID"
-    oci network public-ip list --compartment-id "$COMPARTMENT_OCID" --scope REGION
-    oci os bucket get --bucket-name myatlas-backups --fields approximateSize,approximateCount
-    oci os bucket get --bucket-name myatlas-backups --fields approximateSize,approximateCount \
+    oci compute instance list --compartment-id "$COMPARTMENT_OCID" --all
+    oci bv boot-volume list --compartment-id "$COMPARTMENT_OCID" --availability-domain "$AD_NAME" --all
+    oci bv volume list --compartment-id "$COMPARTMENT_OCID" --all
+    oci network public-ip list --compartment-id "$COMPARTMENT_OCID" --scope REGION --all
+    oci network public-ip list --compartment-id "$COMPARTMENT_OCID" --scope AVAILABILITY_DOMAIN --availability-domain "$AD_NAME" --all
+    oci os bucket get --bucket-name myatlas-backups --fields approximateSize --fields approximateCount
+    oci os bucket get --bucket-name myatlas-backups --fields approximateSize --fields approximateCount \
       | jq -r '.data."approximate-size"'
     ```
   - **Bucket usage evidence note:** Without `--fields`, `oci os bucket get` returns a null approximate size. Parse `.data."approximate-size"` (bytes; and optionally `.data."approximate-count"`) and record the exact command and output in the verification note. The 20 GiB cap is enforced in bytes, so compare the parsed value against `20 * 1024^3` (21,474,836,480 bytes), not against raw `20`.
