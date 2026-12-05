@@ -216,7 +216,7 @@ ssh -i ~/.ssh/myatlas_prod -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-
 - `/actuator/health` returned `404`.
 - Web root returned `200`.
 - Negative tests returned exit `1`: `https://example.invalid` failed 10 checks and `https://myatlas.services/wrong` failed 7 checks.
-- The first passing production smoke test establishes the HSTS stable-period start time as `2026-12-02T14:37:44Z`.
+- The first passing production smoke test occurred at `2026-12-02T14:37:44Z`, but that stable period was invalidated when `/tmp/opencode` was cleared and the hourly evidence log disappeared. A restart at `2026-12-03T14:00:22Z` was also invalidated because the cron `printf` format contained unescaped `%` characters, so no hourly runs executed. A third window starting `2026-12-03T16:32:15Z` reached its final smoke test at `2026-12-04T16:35:03Z`, but hourly checks were missing from `22:17Z` to `09:17Z` because the workstation slept. That window cannot prove continuous checks. The current stable-period start is the instance-side passing smoke test at `2026-12-05T14:19:29Z`.
 
 **Commands used:**
 
@@ -242,7 +242,7 @@ ssh -i ~/.ssh/myatlas_prod -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-
 
 ### M7.5 — Security checks and HSTS stable period
 
-**Result:** In progress. All non-HSTS checks passed. HSTS has **not** been added yet because the required 24-hour stable period started at `2026-12-02T14:37:44Z` and has not elapsed.
+**Result:** In progress. All non-HSTS checks passed. HSTS has **not** been added yet because the instance-side 24-hour stable period started at `2026-12-05T14:19:29Z` and has not elapsed.
 
 - SSH on both hosts: `permitrootlogin no` and `passwordauthentication no`.
 - UFW on instance 1 is active with default incoming deny; allowed inbound rules are SSH only from `85.246.98.74`, HTTP/HTTPS from anywhere, and PostgreSQL `5432` only from instance 2 `10.0.0.133`.
@@ -253,7 +253,7 @@ ssh -i ~/.ssh/myatlas_prod -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-
 - Pre-HSTS check: `curl -sI https://myatlas.services | grep -i strict-transport-security` printed nothing and exited `1`.
 - Secrets: `/srv/myatlas/app/infra/compose/.env.production` and `/etc/myatlas/backup.env` are mode `600 deploy:deploy`; `/etc/myatlas/age.pub` is mode `644 root:root`; `.env.production` is git-ignored; no private age key exists on instance 1.
 - The final stable-period smoke test, UTC end timestamp, HSTS Caddy change, and post-HSTS smoke test are still pending.
-- M7.6 external uptime monitor is **not configured**. Instead, the M7.5 stable-period cadence is a local hourly cron at minute 17 that runs `./scripts/ops/smoke-test.sh https://myatlas.services` and appends timestamped output to `/tmp/opencode/myatlas-smoke-24h.log`. A one-shot final run is scheduled for `2026-12-03T14:40Z`, after the 24-hour point, logging to `/tmp/opencode/myatlas-smoke-final.log`. The baseline production run passed with exit `0`. Remove both cron entries after the final run.
+- M7.6 external uptime monitor is **not configured**. Instead, the M7.5 stable-period cadence is now an instance-side hourly cron on instance 1 at minute 17 that runs `/srv/myatlas/bin/smoke-test.sh https://myatlas.services` and appends timestamped output to `/srv/myatlas/smoke-24h-instance.log`. A one-shot final run is scheduled for `2026-12-06T14:30Z`, after the 24-hour point, logging to `/srv/myatlas/smoke-final-instance.log`. The script was copied to `/srv/myatlas/bin/smoke-test.sh`, the instance baseline production run passed with exit `0`, and the local workstation cron entries were removed. The earlier `/tmp/opencode` logs were cleared, the second window had unescaped cron `%` characters, and the third window had a workstation sleep gap, so none can be used as continuous evidence. Remove the instance cron entries after the final run.
 
 **Commands used:**
 
@@ -281,3 +281,33 @@ ssh -i ~/.ssh/myatlas_prod deploy@145.241.233.195 'stat -c "%a %U:%G %n" /srv/my
 - Existing owned sections: TLS probe and rollback (M3.3), split deployment (M4.9), Email outage (M5.4), Restore DB/Backup failure/Encryption key loss/Object Storage quota (M6.7).
 - M7.2 "Production inspection" is in [`observability.md`](observability.md), as required by M7.2, and is not duplicated in the runbook.
 - `git diff --check` passed for the documentation changes.
+
+## M8 — Cost/capacity guardrails and exit checks
+
+### M8.1 — Limits checker
+
+**Result:** Pending production run. `scripts/ops/check-limits.sh` exists and is executable. It accepts `--compartment-id`/`--availability-domain` or `COMPARTMENT_OCID`/`AD_NAME`, inventories instances, boot volumes, boot-volume attachments, block volumes, reserved and ephemeral public IPs, and the `myatlas-backups` bucket, and exits non-zero on a cap breach or orphaned boot volume. It uses the caller's OCI CLI profile and does not pass `--auth instance_principal`.
+
+- Validated with `bash -n`, remote `shellcheck`, and fake-OCI fixtures for the passing case plus orphan, paid-shape, storage-cap, and bucket-cap failures.
+- The real tenancy run from OCI Cloud Shell or a workstation OCI CLI profile is still required. No `oci os bucket get` production output has been captured yet, so this task is not closed.
+
+**Command to run:**
+
+```sh
+./scripts/ops/check-limits.sh \
+  --compartment-id <COMPARTMENT_OCID> \
+  --availability-domain <AD_NAME>
+```
+
+### M8.2 — Capacity and idle-reclamation monitoring
+
+**Result:** Accepted. The runbook now has `UK South capacity failure` and `Idle-instance reclamation recovery` sections with symptoms, checks, exact commands, expected output, and escalation.
+
+- Capacity: the A1 shape was unavailable; the plan deliberately uses two `VM.Standard.E2.1.Micro` hosts. If an E2.1.Micro launch fails in one AD, retry the remaining ADs and record the failures. Never upgrade to a paid shape.
+- Monitoring: use OCI Console → Compute → Instances → Metrics for CPU, network, and memory. OCI may reclaim Always Free instances based on 7-day low activity; keep the nightly backup, restore evidence, and reserve-IP state current.
+- Recovery: recreate instance 1 from its preserved boot volume, reattach `myatlas-data-01`, reassociate the reserved IP, update GoDaddy A records only if the address changed, then rerun the smoke test. Recreate instance 2 from its preserved boot volume and rerun the same verification.
+- The runbook sections own the exact recovery commands; this entry records the monitoring decision and links the capacity baseline to the M0.2 Limits/Usage evidence.
+
+### M8.5 — Roadmap and cross-references
+
+**Result:** Accepted. [`ROADMAP.md`](../ROADMAP.md) §7 now matches the deployed two-host `VM.Standard.E2.1.Micro` AMD64 topology, points to the private backup bucket instead of the Stage 5 media ledger, and explicitly defers the media storage/request-budget exhaustion check to Stage 5. [`observability.md`](observability.md) already contains the production inspection commands from M7.2. [`CONTRIBUTING.md`](../../CONTRIBUTING.md) and [`AGENTS.md`](../../AGENTS.md) now point to [`runbook.md`](runbook.md) for production deployment, recovery, and inspection.

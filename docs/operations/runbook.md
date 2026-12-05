@@ -13,8 +13,11 @@ Currently covered:
 - TLS renewal failure (M7.7)
 - Disk pressure and Docker cleanup (M7.7)
 - SSH/UFW lockout recovery (M7.7)
+- UK South capacity failure (M8.2)
+- Idle-instance reclamation recovery (M8.2)
 
-Capacity and idle-instance follow-up belongs to M8.2 and is not covered here yet.
+All Stage 2 operational sections listed above are now covered. M8.7 consolidates
+and verifies them.
 
 ## TLS probe and rollback
 
@@ -849,3 +852,222 @@ If the OCI console connection also fails, escalate to the owner with the
 instance OCID, current owner IP, last working SSH command, and the exact UFW or
 security-list change. Do not disable UFW permanently or open unrestricted
 SSH/database/application ports to restore access.
+
+## UK South capacity failure
+
+The tenancy is home-region UK South with three availability domains. The A1
+shape was unavailable, so the plan deliberately uses two
+`VM.Standard.E2.1.Micro` hosts. If an E2.1.Micro launch fails in one AD, retry
+the other two ADs. Never upgrade to a paid shape.
+
+### Symptoms
+
+- `oci compute instance launch` returns `Out of host capacity`,
+  `InternalError`, or a capacity message for an E2.1.Micro shape.
+- An instance stays in `PROVISIONING` or fails before `RUNNING`.
+- A1 capacity is retried even though the plan does not use A1.
+
+### Checks
+
+1. List the three availability domains and the current instances:
+
+   ```sh
+   oci iam availability-domain list --compartment-id <TENANCY_OCID> --query 'data[].name' --output table
+   oci compute instance list --compartment-id <COMPARTMENT_OCID> --query 'data[].{name:"display-name",state:"lifecycle-state",ad:"availability-domain",shape:shape}' --output table
+   ```
+
+   Expected: three AD names and the existing `myatlas-prod-01` and
+   `myatlas-prod-02` instances, or only the missing host if a launch failed.
+2. Read the launch error before retrying. `Out of host capacity` is an AD
+   capacity failure. `LimitExceeded` or a quota message means the limits
+   baseline changed; stop and compare the Limits/Usage page with the M0.2
+   baseline.
+3. Retry the failed host in each remaining AD with the same M1.3 launch
+   command:
+
+   ```sh
+   oci compute instance launch \
+     --compartment-id <COMPARTMENT_OCID> \
+     --availability-domain <AD_NAME_TO_TRY> \
+     --shape VM.Standard.E2.1.Micro \
+     --image-id <UBUNTU_24_04_AMD64_IMAGE_OCID> \
+     --display-name myatlas-prod-<01-or-02> \
+     --subnet-id <PUBLIC_SUBNET_OCID> \
+     --assign-public-ip true \
+     --ssh-authorized-keys-file <SSH_PUBLIC_KEY_PATH>
+   ```
+
+   Expected: `lifecycle-state` reaches `RUNNING`. Record the AD that succeeded
+   and the exact error text from the ADs that failed.
+4. Confirm the result is still within Always Free limits from OCI Cloud Shell:
+
+   ```sh
+   ./scripts/ops/check-limits.sh \
+     --compartment-id <COMPARTMENT_OCID> \
+     --availability-domain <AD_NAME_INST1>
+   ```
+
+   Expected: the checker reports two E2.1.Micro instances, two boot volumes,
+   one 50 GB block volume, one reserved public IP, one ephemeral public IP,
+   no orphaned boot volume, and bucket usage below 20 GiB.
+
+### Recovery
+
+1. Keep the two-host E2.1.Micro design. Do not provision an A1 host and do not
+   upgrade to a paid shape to bypass capacity.
+2. If one AD fails, try each of the other two ADs once. Do not delete a
+   working host, its boot volume, its block volume, or the reserved IP to
+   "reset" capacity.
+3. If all three ADs fail, wait and retry later while keeping the existing
+   host(s), backups, and reserved IP in place.
+4. After any successful launch, rerun the host bootstrap and deployment steps
+   for that host, then verify:
+
+   ```sh
+   ./scripts/ops/check-limits.sh \
+     --compartment-id <COMPARTMENT_OCID> \
+     --availability-domain <AD_NAME_INST1>
+   ./scripts/ops/smoke-test.sh https://myatlas.services
+   ```
+
+### Escalation
+
+If no AD accepts an E2.1.Micro launch, escalate to the owner with the three AD
+names, the exact launch command, the error text from each AD, the current
+instance inventory, and the Limits/Usage baseline. Do not create a paid
+resource or a third instance while waiting for capacity.
+
+## Idle-instance reclamation recovery
+
+OCI may reclaim Always Free instances based on 7-day low CPU, network, or memory
+activity. This deployment is low-traffic, so monitor Compute → Instances →
+Metrics and keep the nightly backup and restore evidence current. Reclamation
+does not change the Always Free rules and does not by itself delete a preserved
+boot volume.
+
+### Symptoms
+
+- One or both hosts disappear, or show `TERMINATED`/`STOPPED` in the OCI
+  Console, while the reserved IP or boot volume still exists.
+- HTTPS or SSH fails; the smoke test fails and DNS resolves to an address with
+  no listener.
+- The reserved public IP is `AVAILABLE` or unattached instead of attached to
+  instance 1.
+
+### Checks
+
+1. Inventory instances, boot volumes, block volumes, and public IPs:
+
+   ```sh
+   oci compute instance list --compartment-id <COMPARTMENT_OCID> --query 'data[].{name:"display-name",state:"lifecycle-state",id:id,ad:"availability-domain",shape:shape}' --output table
+   oci bv boot-volume list --compartment-id <COMPARTMENT_OCID> --availability-domain <AD_NAME_INST1> --query 'data[].{name:"display-name",id:id,size:"size-in-gbs",state:"lifecycle-state"}' --output table
+   oci bv boot-volume list --compartment-id <COMPARTMENT_OCID> --availability-domain <AD_NAME_INST2> --query 'data[].{name:"display-name",id:id,size:"size-in-gbs",state:"lifecycle-state"}' --output table
+   oci compute boot-volume-attachment list --compartment-id <COMPARTMENT_OCID> --availability-domain <AD_NAME_INST1>
+   oci bv volume list --compartment-id <COMPARTMENT_OCID> --query 'data[].{name:"display-name",id:id,size:"size-in-gbs",state:"lifecycle-state"}' --output table
+   oci network public-ip list --compartment-id <COMPARTMENT_OCID> --scope REGION --query 'data[].{ip:"ip-address",lifetime:lifetime,assigned:"assigned-entity-id"}' --output table
+   ```
+
+   Expected: the preserved boot volume for each host, the 50 GB
+   `myatlas-data-01` block volume, and the reserved public IP. The reserved IP
+   may be unattached. Do not launch a replacement until the old instance is
+   confirmed `TERMINATED`, or the replacement can exceed the two-instance or
+   boot-volume allowance.
+2. Confirm backups and the last verified restore point before changing
+   anything. The backup bucket and `/srv/myatlas/backups` staging evidence
+   remain the recovery source if a boot volume is also lost.
+3. Confirm DNS and the public address:
+
+   ```sh
+   dig +short A myatlas.services @1.1.1.1
+   dig +short A www.myatlas.services @1.1.1.1
+   ```
+
+   Expected: both names return the reserved IP while it is attached, or the
+   replacement address after a documented DNS update.
+
+### Recovery
+
+1. Recreate instance 1 from its preserved boot volume. Do not pass an image:
+
+   ```sh
+   oci compute instance launch \
+     --compartment-id <COMPARTMENT_OCID> \
+     --availability-domain <AD_NAME_INST1> \
+     --shape VM.Standard.E2.1.Micro \
+     --display-name myatlas-prod-01 \
+     --subnet-id <PUBLIC_SUBNET_OCID> \
+     --assign-public-ip false \
+     --ssh-authorized-keys-file <SSH_PUBLIC_KEY_PATH> \
+     --source-boot-volume-id <INST1_BOOT_VOLUME_OCID>
+   ```
+
+   Expected: the instance reaches `RUNNING` and boots the preserved OS,
+   Docker state, `/etc/fstab`, and `/srv/myatlas` configuration.
+2. Reattach the 50 GB block volume to the new instance 1:
+
+   ```sh
+   oci compute volume-attachment attach \
+     --instance-id <NEW_INSTANCE1_OCID> \
+     --volume-id <MYATLAS_DATA_01_OCID> \
+     --type paravirtualized \
+     --device /dev/oracleoci/oraclevdb
+   ```
+
+3. Find the new primary VNIC and private IP, then reassociate the reserved
+   public IP:
+
+   ```sh
+   oci compute instance list-vnics --instance-id <NEW_INSTANCE1_OCID>
+   oci network private-ip list --vnic-id <NEW_VNIC_OCID> --subnet-id <PUBLIC_SUBNET_OCID>
+   oci network public-ip update \
+     --public-ip-id <RESERVED_PUBLIC_IP_OCID> \
+     --private-ip-id <NEW_PRIVATE_IP_OCID>
+   ```
+
+   Expected: the reserved IP is attached to instance 1 and
+   `dig +short A myatlas.services @1.1.1.1` still returns it. If the reserved
+   IP cannot be recovered and the address changes, update the GoDaddy apex and
+   `www` A records to the new address and record the change.
+4. Recreate instance 2 from its preserved boot volume with an ephemeral public
+   IP:
+
+   ```sh
+   oci compute instance launch \
+     --compartment-id <COMPARTMENT_OCID> \
+     --availability-domain <AD_NAME_INST2> \
+     --shape VM.Standard.E2.1.Micro \
+     --display-name myatlas-prod-02 \
+     --subnet-id <PUBLIC_SUBNET_OCID> \
+     --assign-public-ip true \
+     --ssh-authorized-keys-file <SSH_PUBLIC_KEY_PATH> \
+     --source-boot-volume-id <INST2_BOOT_VOLUME_OCID>
+   ```
+
+   Expected: instance 2 reaches `RUNNING` and keeps its internal service
+   identity. Restore its SSH and UFW rules from the M2 bootstrap if the
+   preserved boot volume cannot supply them.
+5. After boot, verify the mount, Compose state, and public surface:
+
+   ```sh
+   ssh -i <SSH_PRIVATE_KEY_PATH> deploy@<RESERVED_PUBLIC_IP> 'findmnt /srv/myatlas'
+   ssh -i <SSH_PRIVATE_KEY_PATH> deploy@<RESERVED_PUBLIC_IP> 'cd /srv/myatlas/app && docker compose -f infra/compose/production-instance1.yml --env-file infra/compose/.env.production ps'
+   ssh -i <SSH_PRIVATE_KEY_PATH> -J deploy@<RESERVED_PUBLIC_IP> deploy@10.0.0.133 'cd /srv/myatlas/app && docker compose -f infra/compose/production-instance2.yml --env-file infra/compose/.env.production ps'
+   ./scripts/ops/smoke-test.sh https://myatlas.services
+   ./scripts/ops/check-public-ports.sh myatlas.services --ssh-expected open
+   ```
+
+   Expected: `findmnt` shows the ext4 block-volume mount, Compose services are
+   `running`/`healthy` on both hosts, the smoke test exits `0`, and only
+   `22`/`80`/`443` are open publicly.
+6. Re-run the nightly backup verification after recovery and confirm the next
+   scheduled backup uploads.
+
+### Escalation
+
+If the boot volume was also lost, restore from the newest verified backup into
+a clean database before recreating services, and treat the restore as the
+authoritative recovery point. If OCI repeats idle reclamation or DNS cannot be
+restored without breaking the apex, escalate to the owner with the instance,
+boot-volume, block-volume, and public-IP OCIDs, the last smoke output, and the
+backup bucket usage. Do not disable backups or create paid capacity while
+waiting.

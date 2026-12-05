@@ -16,6 +16,8 @@ constraints first; this file supplies repository-specific context.
   `docs/engineering/service-archetype.md` for backend implementation rules.
 - Use `docs/operations/observability.md` for request-ID logging, health
   endpoint behavior, and the current status of the planned Media counters.
+- Use `docs/operations/runbook.md` for production deployment, recovery, and
+  inspection procedures.
 
 ## Service and data ownership
 

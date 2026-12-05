@@ -113,18 +113,18 @@ Stages 4 and 6 may overlap after the core journey is stable. Stage 5 is intentio
 ### Work to complete
 
 - Provision only the verified Always Free resources in the tenancy's home region. Set tenancy alerts and review actual usage after provisioning.
-- Build ARM64 container images and deploy with Docker Compose. Keep PostgreSQL private and expose only the HTTPS entry point.
+- Build `linux/amd64` container images and deploy with split Docker Compose projects on two `VM.Standard.E2.1.Micro` hosts. Keep PostgreSQL private and expose only the HTTPS entry point.
 - Establish HTTPS, hostname routing, secrets handling, health checks, logs, and controlled SSH access.
-- Configure OCI Object Storage access through the Media service only. Test the request ledger with a deliberately low local limit before relying on the real monthly limit.
+- Configure a private OCI Object Storage bucket for encrypted backups; keep it non-public. Media request-ledger work is deferred to Stage 5.
 - Set up encrypted database backups and an initial restore rehearsal. Confirm what a deletion means while a backup still contains older data.
-- Add a small operational note covering restart, restore, disk pressure, quota exhaustion, email outage, and map-tile outage.
+- Maintain a production runbook covering restart, restore, disk pressure, quota exhaustion, email outage, capacity, and instance recovery.
 
 ### Exit checks
 
 - The deployment fits the tenancy's confirmed free allocations and does not depend on paid managed services.
 - A database backup can be restored into a clean local environment.
 - Public traffic cannot reach service ports or PostgreSQL directly.
-- Storage and request-budget exhaustion produce a controlled application response and do not silently create a paid resource.
+- Stage 2 verifies that the backup bucket is private and that storage does not silently create a paid resource. The media storage/request-budget exhaustion check is **deferred to Stage 5**, when the media upload path and request ledger exist.
 
 ## 8. Stage 3 — Deliver the first complete Atlas journey
 

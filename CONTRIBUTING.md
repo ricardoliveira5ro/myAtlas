@@ -50,7 +50,9 @@ or open item as an approved product decision.
 
 For request IDs, service logs, health endpoints, and the future Media quota
 counter inspection procedure, see
-[`docs/operations/observability.md`](docs/operations/observability.md).
+[`docs/operations/observability.md`](docs/operations/observability.md). For
+production deployment, recovery, and inspection procedures, see
+[`docs/operations/runbook.md`](docs/operations/runbook.md).
 
 ## 3. Run the project locally
 
