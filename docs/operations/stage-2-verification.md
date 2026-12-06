@@ -242,7 +242,7 @@ ssh -i ~/.ssh/myatlas_prod -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-
 
 ### M7.5 — Security checks and HSTS stable period
 
-**Result:** In progress. All non-HSTS checks passed. HSTS has **not** been added yet because the instance-side 24-hour stable period restarted at `2026-12-05T15:05:06Z` after the M8.6 reboot verification. The earlier `14:19:29Z` window was invalidated by the planned reboots. The new period has not elapsed.
+**Result:** Accepted. The restarted stable period ran from `2026-12-05T15:05:06Z` to the final instance-side smoke run at `2026-12-06T15:30:01Z`–`15:30:03Z`, which exited `0`. HSTS is enabled and verified.
 
 - SSH on both hosts: `permitrootlogin no` and `passwordauthentication no`.
 - UFW on instance 1 is active with default incoming deny; allowed inbound rules are SSH only from `85.246.98.74`, HTTP/HTTPS from anywhere, and PostgreSQL `5432` only from instance 2 `10.0.0.133`.
@@ -251,9 +251,10 @@ ssh -i ~/.ssh/myatlas_prod -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-
 - `DOCKER-USER` on instance 2 accepts `8082:8084` only from `10.0.0.237`, accepts outbound `5432` only to `10.0.0.237`, and drops the same forbidden port ranges.
 - Public checks: `/actuator/health` returned `404`; `/api/v1/unknown` returned `404 application/problem+json`; TLS issuer is `C=US, O=Let's Encrypt, CN=YE1`, valid `Nov 25 13:48:23 2026 GMT` through `Feb 23 13:48:22 2027 GMT`.
 - Pre-HSTS check: `curl -sI https://myatlas.services | grep -i strict-transport-security` printed nothing and exited `1`.
+- Stable-period evidence: the minute-17 instance cron ran through the window, and the one-shot final run at `2026-12-06T15:30Z` logged to `/srv/myatlas/smoke-final-instance.log` and passed. The instance cron entries were removed after the final run. The new-window baseline at `2026-12-05T15:05:06Z` passed with exit `0`; prior logs were rotated to `smoke-24h-instance.log.pre-reset-<timestamp>` and `smoke-final-instance.log.pre-reset-<timestamp>`.
+- HSTS: added `Strict-Transport-Security "max-age=31536000; includeSubDomains"` to `infra/compose/Caddyfile`, copied it to instance 1, and restarted Caddy. `curl -sSI https://myatlas.services` returned the header. The first attempt used the Caddy v1-style `always` suffix, which Caddy v2 parsed as a search/replace argument; removing `always` fixed it.
 - Secrets: `/srv/myatlas/app/infra/compose/.env.production` and `/etc/myatlas/backup.env` are mode `600 deploy:deploy`; `/etc/myatlas/age.pub` is mode `644 root:root`; `.env.production` is git-ignored; no private age key exists on instance 1.
-- The final stable-period smoke test, UTC end timestamp, HSTS Caddy change, and post-HSTS smoke test are still pending.
-- M7.6 external uptime monitor is **not configured**. Instead, the M7.5 stable-period cadence is an instance-side hourly cron on instance 1 at minute 17 that runs `/srv/myatlas/bin/smoke-test.sh https://myatlas.services` and appends timestamped output to `/srv/myatlas/smoke-24h-instance.log`. The one-shot final run is now scheduled for `2026-12-06T15:30Z`, after the restarted 24-hour point, logging to `/srv/myatlas/smoke-final-instance.log`. The new-window baseline at `2026-12-05T15:05:06Z` passed with exit `0`; the prior logs were rotated to `smoke-24h-instance.log.pre-reset-<timestamp>` and `smoke-final-instance.log.pre-reset-<timestamp>`. The script was copied to `/srv/myatlas/bin/smoke-test.sh`, the earlier instance baseline production run passed with exit `0`, and the local workstation cron entries were removed. Earlier `/tmp/opencode` logs were cleared, the second window had unescaped cron `%` characters, and the third window had a workstation sleep gap, so none can be used as continuous evidence. Remove the instance cron entries after the final run.
+- M7.6 external uptime monitor is **not configured**. The owner chose the instance-side hourly cron instead, as recorded above.
 
 **Commands used:**
 
@@ -346,6 +347,10 @@ All limit checks passed.
 - Recovery: recreate instance 1 from its preserved boot volume, reattach `myatlas-data-01`, reassociate the reserved IP, update GoDaddy A records only if the address changed, then rerun the smoke test. Recreate instance 2 from its preserved boot volume and rerun the same verification.
 - The runbook sections own the exact recovery commands; this entry records the monitoring decision and links the capacity baseline to the M0.2 Limits/Usage evidence.
 
+### M8.3 — Reserved public IP billing
+
+**Result:** Accepted. The owner confirmed on `2026-12-06` that OCI Billing & Cost Management and the Limits/Usage page show no charge for the reserved public IP. Reserved IP `145.241.233.195` remains attached to instance 1; the ephemeral-IP fallback and GoDaddy DNS update were not needed.
+
 ### M8.5 — Roadmap and cross-references
 
 **Result:** Accepted. [`ROADMAP.md`](../ROADMAP.md) §7 now matches the deployed two-host `VM.Standard.E2.1.Micro` AMD64 topology, points to the private backup bucket instead of the Stage 5 media ledger, and explicitly defers the media storage/request-budget exhaustion check to Stage 5. [`observability.md`](observability.md) already contains the production inspection commands from M7.2. [`CONTRIBUTING.md`](../../CONTRIBUTING.md) and [`AGENTS.md`](../../AGENTS.md) now point to [`runbook.md`](runbook.md) for production deployment, recovery, and inspection.
@@ -378,3 +383,56 @@ ssh -i ~/.ssh/myatlas_prod -J deploy@145.241.233.195 deploy@10.0.0.133 'cd /srv/
 - Added a `Security model` entry stating that `deploy` in the `docker` group is root-equivalent and the `deploy` SSH key is highly privileged.
 - Added explicit SSH/UFW check steps before recovery, including current owner-IP discovery, reachability, instance-state confirmation, and non-destructive rule inspection.
 - Verified the disk-pressure section includes the boot-time `findmnt /srv/myatlas` check and the SSH/UFW section includes OCI Console console-connection and OCI Cloud Shell recovery commands.
+
+### M8.8 — Final Stage 2 exit-check suite
+
+**Result:** Accepted. HSTS, the post-HSTS smoke test, public port checks, and backup verification passed. The owner approved reusing the last successful M8.1 `check-limits.sh` run and M6.6 restore rehearsal as the final M8.8 evidence because no compute, storage, IP, backup-format, or restore-path change followed those runs; the only production change was the Caddy HSTS header. No claim is made that a new limits or restore run occurred during M8.8.
+
+**HSTS and smoke:**
+
+```text
+strict-transport-security: max-age=31536000; includeSubDomains
+
+PASS https_root (200)
+PASS http_to_https (308 -> https://myatlas.services/)
+PASS www_to_apex (301 -> https://myatlas.services/)
+PASS ping_identity (200, X-Request-ID 48eb8ece-f9d3-4fbf-8260-12d406ef4b2b)
+PASS ping_atlas (200, X-Request-ID fc30899f-1681-4362-97f9-41132ed9e488)
+PASS ping_media (200, X-Request-ID eb491c3c-7ada-4496-ad7a-4ade814b29bb)
+PASS ping_social (200, X-Request-ID 3d4af7f0-37fb-4ca4-a7e6-b4bff67cda8a)
+PASS unknown_api (404, application/problem+json)
+PASS actuator (404)
+PASS web_root (200)
+All smoke checks passed.
+```
+
+**Public ports:**
+
+```text
+PASS https port 443 open (expected open)
+PASS http port 80 open (expected open)
+PASS ssh port 22 open (expected open)
+PASS forbidden port 3000 closed (expected closed)
+PASS forbidden port 5432 closed (expected closed)
+PASS forbidden port 8080 closed (expected closed)
+PASS forbidden port 8081 closed (expected closed)
+PASS forbidden port 8082 closed (expected closed)
+PASS forbidden port 8083 closed (expected closed)
+PASS forbidden port 8084 closed (expected closed)
+All public port checks passed.
+```
+
+**Backup verification:**
+
+```text
+object: daily/social_db-20261206T024247Z.dump.age
+bytes: 3933
+age header ok
+```
+
+- `check-limits.sh`: the latest successful run remains the M8.1 output above, which passed all limits checks. A rerun from instance 1 returned `NotAuthorizedOrNotFound` on `list_instances` because the instance-principal dynamic group does not grant compute read access. The owner approved reusing the M8.1 result instead of rerunning from OCI Cloud Shell.
+- Restore rehearsal: M6.6 is the last successful restore (`account_db`, `account_service_marker = 1`, Flyway row present). The latest backup object above was downloaded and verified; it was not decrypted for a new rehearsal because the offline `age` private key is not present on the workstation or instance 1. The owner approved reusing the M6.6 rehearsal.
+
+### M8.4 — Stage 2 verification note
+
+**Result:** Accepted. The note records the tenancy/quota baseline, DNS, inventory, first deploy, runtime limits, email, backup/restore evidence, security checks, cost/capacity checks, and the exit-check mapping through M8.8. It also records the reset stable period, HSTS activation, the final M8.8 output, and the owner-approved reuse of the M8.1 limits result and M6.6 restore rehearsal.
