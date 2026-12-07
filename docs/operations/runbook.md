@@ -332,7 +332,7 @@ Instance 2:
 
 `cd /srv/myatlas/app`
 
-`docker compose -f infra/compose/production-instance2.yml --env-file infra/compose/.env.production up -d --wait`
+`docker compose -f infra/compose/production-instance2.yml --env-file infra/compose/.env.production up -d --wait --wait-timeout 600`
 
 `docker compose -f infra/compose/production-instance2.yml --env-file infra/compose/.env.production ps`
 
@@ -345,7 +345,7 @@ Do not publish instance 2's ports publicly. Instance 1's Caddy reaches them at
 `ghcr.io/ricardoliveira5ro/myatlas/{account,atlas,media,social,web}` tagged `main` and immutable `sha-<commit>`.
 
 Each host runs a pull-based rollout timer (no inbound SSH from GitHub, no instance1->instance2 SSH key):
-`myatlas-rollout@instance1.timer` on instance 1 and `myatlas-rollout@instance2.timer` on instance 2. The timer runs `/usr/local/bin/myatlas-rollout <role> main`, which pulls only that host's app images, updates `IMAGE_REGISTRY`/`IMAGE_TAG` in the env file, runs `docker compose up -d --wait`, and (instance 1) runs the smoke test.
+`myatlas-rollout@instance1.timer` on instance 1 and `myatlas-rollout@instance2.timer` on instance 2. The timer runs `/usr/local/bin/myatlas-rollout <role> main`, which pulls only that host's app images, updates `IMAGE_REGISTRY`/`IMAGE_TAG` in the env file, runs `docker compose up -d --wait --wait-timeout 600`, and runs a host-scoped smoke test (`SMOKE_SCOPE=instance1` checks identity/web/redirects; `SMOKE_SCOPE=instance2` checks atlas/media/social). Instance 2's Java services can take several minutes to start together, so its healthchecks use a 5-minute grace period.
 
 One-time host setup (after merging this change):
 
@@ -354,6 +354,8 @@ One-time host setup (after merging this change):
 `sudo install -m 0644 /srv/myatlas/app/infra/systemd/myatlas-rollout.service /etc/systemd/system/myatlas-rollout@.service`
 
 `sudo install -m 0644 /srv/myatlas/app/infra/systemd/myatlas-rollout.timer /etc/systemd/system/myatlas-rollout@.timer`
+
+`sudo install -D -m 0755 <PATH_TO_REPO>/scripts/ops/smoke-test.sh /srv/myatlas/bin/smoke-test.sh`
 
 `sudo systemctl daemon-reload`
 
