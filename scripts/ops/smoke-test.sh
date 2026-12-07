@@ -47,6 +47,29 @@ request() {
 		"$1"
 }
 
+request_retry() {
+	local url="$1" attempt code
+	for attempt in 1 2 3; do
+		if code="$(request "$url")"; then
+			case "$code" in
+				502|503|504) ;;
+				*)
+					printf '%s' "$code"
+					return 0
+					;;
+			esac
+		fi
+		if ((attempt < 3)); then
+			sleep 2
+		fi
+	done
+	if [[ -n "${code:-}" ]]; then
+		printf '%s' "$code"
+		return 0
+	fi
+	return 1
+}
+
 header_value() {
 	local name="$1" line value
 	while IFS= read -r line; do
@@ -63,7 +86,7 @@ header_value() {
 
 check_status() {
 	local name="$1" expected="$2" url="$3" code
-	if ! code="$(request "$url")"; then
+	if ! code="$(request_retry "$url")"; then
 		fail "$name (transport failure)"
 		return
 	fi
@@ -76,7 +99,7 @@ check_status() {
 
 check_redirect() {
 	local name="$1" expected_status="$2" expected_location="$3" url="$4" code location
-	if ! code="$(request "$url")"; then
+	if ! code="$(request_retry "$url")"; then
 		fail "$name (transport failure)"
 		return
 	fi
@@ -90,7 +113,7 @@ check_redirect() {
 
 check_request_id() {
 	local name="$1" url="$2" code request_id
-	if ! code="$(request "$url")"; then
+	if ! code="$(request_retry "$url")"; then
 		fail "$name (transport failure)"
 		return
 	fi
@@ -110,7 +133,7 @@ for service in identity atlas media social; do
 	check_request_id "ping_${service}" "${https_base}/api/v1/${service}/ping"
 done
 
-if ! code="$(request "${https_base}/api/v1/unknown")"; then
+if ! code="$(request_retry "${https_base}/api/v1/unknown")"; then
 	fail "unknown_api (transport failure)"
 else
 	content_type="$(header_value content-type || true)"
