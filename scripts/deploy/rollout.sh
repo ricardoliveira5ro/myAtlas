@@ -112,10 +112,10 @@ compose() {
 
 log "starting services: ${services[*]}"
 if [[ "$role" == "instance1" ]]; then
-  compose up -d --wait postgres
-  compose up -d --wait --remove-orphans account web caddy
+  compose up -d --wait --wait-timeout 600 postgres
+  compose up -d --wait --wait-timeout 600 --remove-orphans account web caddy
 else
-  compose up -d --wait --remove-orphans "${services[@]}"
+  compose up -d --wait --wait-timeout 600 --remove-orphans "${services[@]}"
 fi
 
 compose ps

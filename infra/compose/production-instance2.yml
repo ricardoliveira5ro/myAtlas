@@ -32,8 +32,8 @@ services:
           grep -q '^HTTP/1\.[01] 200' <&3
       interval: 15s
       timeout: 5s
-      retries: 6
-      start_period: 90s
+      retries: 12
+      start_period: 300s
     mem_limit: 352m
     logging: *default-logging
     restart: unless-stopped
@@ -63,8 +63,8 @@ services:
           grep -q '^HTTP/1\.[01] 200' <&3
       interval: 15s
       timeout: 5s
-      retries: 6
-      start_period: 90s
+      retries: 12
+      start_period: 300s
     mem_limit: 288m
     logging: *default-logging
     restart: unless-stopped
@@ -94,8 +94,8 @@ services:
           grep -q '^HTTP/1\.[01] 200' <&3
       interval: 15s
       timeout: 5s
-      retries: 6
-      start_period: 90s
+      retries: 12
+      start_period: 300s
     mem_limit: 224m
     logging: *default-logging
     restart: unless-stopped
