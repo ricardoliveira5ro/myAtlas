@@ -120,14 +120,14 @@ fi
 
 compose ps
 
-if [[ "$role" == "instance1" && "${ROLLOUT_NO_SMOKE:-0}" != "1" ]]; then
+if [[ "${ROLLOUT_NO_SMOKE:-0}" != "1" ]]; then
   smoke="${ROLLOUT_SMOKE_SCRIPT:-$app_dir/scripts/ops/smoke-test.sh}"
   if [[ ! -x "$smoke" ]]; then
     smoke="/srv/myatlas/bin/smoke-test.sh"
   fi
   if [[ -x "$smoke" ]]; then
     log "running smoke test"
-    "$smoke" https://myatlas.services
+    SMOKE_SCOPE="$role" "$smoke" https://myatlas.services
   else
     log "smoke script not found; skipping"
   fi

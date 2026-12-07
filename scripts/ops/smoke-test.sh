@@ -19,6 +19,15 @@ path_prefix="${path_prefix%/}"
 https_base="https://${host}${path_prefix}"
 http_base="http://${host}${path_prefix}"
 www_base="https://www.${host}${path_prefix}"
+scope="${SMOKE_SCOPE:-full}"
+
+case "$scope" in
+	full | instance1 | instance2) ;;
+	*)
+		printf 'SMOKE_SCOPE must be full, instance1, or instance2\n' >&2
+		exit 2
+		;;
+esac
 
 headers="$(mktemp)"
 body="$(mktemp)"
@@ -125,27 +134,32 @@ check_request_id() {
 	fi
 }
 
-check_status "https_root" "200" "${https_base}/"
-check_redirect "http_to_https" "308" "${https_base}/" "${http_base}/"
-check_redirect "www_to_apex" "301" "${https_base}/" "${www_base}/"
+if [[ "$scope" == "full" || "$scope" == "instance1" ]]; then
+	check_status "https_root" "200" "${https_base}/"
+	check_redirect "http_to_https" "308" "${https_base}/" "${http_base}/"
+	check_redirect "www_to_apex" "301" "${https_base}/" "${www_base}/"
+	check_request_id "ping_identity" "${https_base}/api/v1/identity/ping"
 
-for service in identity atlas media social; do
-	check_request_id "ping_${service}" "${https_base}/api/v1/${service}/ping"
-done
-
-if ! code="$(request_retry "${https_base}/api/v1/unknown")"; then
-	fail "unknown_api (transport failure)"
-else
-	content_type="$(header_value content-type || true)"
-	if [[ "$code" == "404" && "$content_type" == *"application/problem+json"* ]]; then
-		pass "unknown_api ($code, $content_type)"
+	if ! code="$(request_retry "${https_base}/api/v1/unknown")"; then
+		fail "unknown_api (transport failure)"
 	else
-		fail "unknown_api (expected 404 application/problem+json, got $code, $content_type)"
+		content_type="$(header_value content-type || true)"
+		if [[ "$code" == "404" && "$content_type" == *"application/problem+json"* ]]; then
+			pass "unknown_api ($code, $content_type)"
+		else
+			fail "unknown_api (expected 404 application/problem+json, got $code, $content_type)"
+		fi
 	fi
+
+	check_status "actuator" "404" "${https_base}/actuator/health"
+	check_status "web_root" "200" "${https_base}/"
 fi
 
-check_status "actuator" "404" "${https_base}/actuator/health"
-check_status "web_root" "200" "${https_base}/"
+if [[ "$scope" == "full" || "$scope" == "instance2" ]]; then
+	for service in atlas media social; do
+		check_request_id "ping_${service}" "${https_base}/api/v1/${service}/ping"
+	done
+fi
 
 if [[ "$failures" -ne 0 ]]; then
 	printf '%s check(s) failed.\n' "$failures" >&2
