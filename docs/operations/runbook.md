@@ -339,40 +339,55 @@ Instance 2:
 Do not publish instance 2's ports publicly. Instance 1's Caddy reaches them at
 `<INSTANCE2_PRIVATE_IP>:8082` through `:8084`.
 
-#### Update deploy
+#### Auto deploy (merge to `main`)
 
-Use a new `IMAGE_TAG` for every code change. Reusing a tag already loaded on a
-host can leave the old image in place.
+`.github/workflows/publish-images.yml` builds and pushes linux/amd64 images to GHCR on every push to `main` (and on manual `workflow_dispatch`):
+`ghcr.io/ricardoliveira5ro/myatlas/{account,atlas,media,social,web}` tagged `main` and immutable `sha-<commit>`.
 
-`export IMAGE_TAG=<NEW_TAG>`
+Each host runs a pull-based rollout timer (no inbound SSH from GitHub, no instance1->instance2 SSH key):
+`myatlas-rollout@instance1.timer` on instance 1 and `myatlas-rollout@instance2.timer` on instance 2. The timer runs `/usr/local/bin/myatlas-rollout <role> main`, which pulls only that host's app images, updates `IMAGE_REGISTRY`/`IMAGE_TAG` in the env file, runs `docker compose up -d --wait`, and (instance 1) runs the smoke test.
 
-`docker buildx build --platform linux/amd64 -t myatlas/account:$IMAGE_TAG ./services/account`
+One-time host setup (after merging this change):
 
-`docker buildx build --platform linux/amd64 -t myatlas/atlas:$IMAGE_TAG ./services/atlas`
+`sudo install -m 0755 /srv/myatlas/app/scripts/deploy/rollout.sh /usr/local/bin/myatlas-rollout`
 
-`docker buildx build --platform linux/amd64 -t myatlas/media:$IMAGE_TAG ./services/media`
+`sudo install -m 0644 /srv/myatlas/app/infra/systemd/myatlas-rollout.service /etc/systemd/system/myatlas-rollout@.service`
 
-`docker buildx build --platform linux/amd64 -t myatlas/social:$IMAGE_TAG ./services/social`
+`sudo install -m 0644 /srv/myatlas/app/infra/systemd/myatlas-rollout.timer /etc/systemd/system/myatlas-rollout@.timer`
 
-`docker buildx build --platform linux/amd64 -t myatlas/web:$IMAGE_TAG ./apps/web`
+`sudo systemctl daemon-reload`
 
-`docker save myatlas/account:$IMAGE_TAG myatlas/atlas:$IMAGE_TAG myatlas/media:$IMAGE_TAG myatlas/social:$IMAGE_TAG | gzip > /tmp/myatlas-backend-$IMAGE_TAG.tar.gz`
+Instance 1: `sudo systemctl enable --now myatlas-rollout@instance1.timer`
 
-`scp -i ~/.ssh/myatlas_prod /tmp/myatlas-backend-$IMAGE_TAG.tar.gz deploy@<INSTANCE1_PUBLIC_IP>:/srv/myatlas/app/`
+Instance 2: `sudo systemctl enable --now myatlas-rollout@instance2.timer`
 
-`scp -i ~/.ssh/myatlas_prod /tmp/myatlas-backend-$IMAGE_TAG.tar.gz deploy@<INSTANCE2_PUBLIC_IP>:/srv/myatlas/app/`
+Check status/logs:
 
-On each host, load the bundle and set the new tag before recreating services:
+`systemctl list-timers --all | grep myatlas-rollout`
 
-`cd /srv/myatlas/app`
+`sudo journalctl -u myatlas-rollout@instance1.service -n 100 --no-pager`
 
-`docker load -i myatlas-backend-$IMAGE_TAG.tar.gz`
+Manual rollout / redeploy:
 
-`sed -i 's/^IMAGE_TAG=.*/IMAGE_TAG=<NEW_TAG>/' infra/compose/.env.production`
+`sudo /usr/local/bin/myatlas-rollout instance1 main`  (or a specific `sha-<commit>`)
 
-`docker compose -f infra/compose/production-instance1.yml --env-file infra/compose/.env.production up -d --force-recreate --no-deps account web`
+`sudo /usr/local/bin/myatlas-rollout instance2 main`
 
-`docker compose -f infra/compose/production-instance2.yml --env-file infra/compose/.env.production up -d --force-recreate --no-deps atlas media social`
+Pause auto deploy: `sudo systemctl disable --now myatlas-rollout@instance1.timer` (and instance2).
+
+#### Manual image deploy (fallback)
+
+Use this only when auto-deploy is paused or GHCR is unavailable. Prefer immutable `sha-<commit>` tags.
+
+`export IMAGE_TAG=<TAG>`
+
+`export IMAGE_REGISTRY=ghcr.io/ricardoliveira5ro/myatlas`
+
+On each host, after the image exists in GHCR:
+
+`cd /srv/myatlas/app && sudo /usr/local/bin/myatlas-rollout instance1 <TAG>`
+
+`cd /srv/myatlas/app && sudo /usr/local/bin/myatlas-rollout instance2 <TAG>`
 
 #### Restart
 
@@ -384,13 +399,15 @@ Restart one service without disturbing its neighbours:
 
 #### Rollback image tag
 
-To roll back service images, load the previous bundle, set `IMAGE_TAG` to the
-previous tag in both `.env.production` files, then recreate the affected
-services:
+Roll back by deploying a previous immutable tag (preferred) or the prior known-good `sha-<commit>`:
+
+`sudo /usr/local/bin/myatlas-rollout instance1 <PREVIOUS_TAG>`
+
+`sudo /usr/local/bin/myatlas-rollout instance2 <PREVIOUS_TAG>`
+
+If GHCR is unavailable, load a previously saved local bundle and set `IMAGE_TAG`/`IMAGE_REGISTRY` in both `.env.production` files, then recreate affected services:
 
 `docker load -i /srv/myatlas/app/myatlas-backend-<PREVIOUS_TAG>.tar.gz`
-
-`sed -i 's/^IMAGE_TAG=.*/IMAGE_TAG=<PREVIOUS_TAG>/' infra/compose/.env.production`
 
 `docker compose -f infra/compose/production-instance1.yml --env-file infra/compose/.env.production up -d --force-recreate --no-deps account web`
 

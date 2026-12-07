@@ -17,7 +17,9 @@ constraints first; this file supplies repository-specific context.
 - Use `docs/operations/observability.md` for request-ID logging, health
   endpoint behavior, and the current status of the planned Media counters.
 - Use `docs/operations/runbook.md` for production deployment, recovery, and
-  inspection procedures.
+  inspection procedures. Production deploys are pull-based: pushes to `main`
+  publish GHCR images (`.github/workflows/publish-images.yml`) and each host's
+  `myatlas-rollout` systemd timer pulls/recreates its own services.
 
 ## Service and data ownership
 

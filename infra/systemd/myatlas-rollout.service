@@ -1,0 +1,14 @@
+[Unit]
+Description=MyAtlas pull-based rollout (%i)
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+Environment=ROLLOUT_APP_DIR=/srv/myatlas/app
+Environment=ROLLOUT_ENV_FILE=/srv/myatlas/app/infra/compose/.env.production
+Environment=ROLLOUT_REGISTRY=ghcr.io/ricardoliveira5ro/myatlas
+Environment=ROLLOUT_TAG=main
+ExecStart=/usr/local/bin/myatlas-rollout %i main
+Nice=10
+TimeoutStartSec=15min

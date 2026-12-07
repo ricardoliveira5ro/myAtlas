@@ -1,0 +1,12 @@
+[Unit]
+Description=MyAtlas pull-based rollout timer (%i)
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=2min
+RandomizedDelaySec=30s
+Persistent=true
+Unit=myatlas-rollout@%i.service
+
+[Install]
+WantedBy=timers.target

@@ -113,7 +113,7 @@ Stages 4 and 6 may overlap after the core journey is stable. Stage 5 is intentio
 ### Work to complete
 
 - Provision only the verified Always Free resources in the tenancy's home region. Set tenancy alerts and review actual usage after provisioning.
-- Build `linux/amd64` container images and deploy with split Docker Compose projects on two `VM.Standard.E2.1.Micro` hosts. Keep PostgreSQL private and expose only the HTTPS entry point.
+- Build `linux/amd64` container images and deploy with split Docker Compose projects on two `VM.Standard.E2.1.Micro` hosts. Keep PostgreSQL private and expose only the HTTPS entry point. After Stage 2, `main` publishes images to GHCR and host-side rollout timers pull/recreate services (see `docs/operations/runbook.md`).
 - Establish HTTPS, hostname routing, secrets handling, health checks, logs, and controlled SSH access.
 - Configure a private OCI Object Storage bucket for encrypted backups; keep it non-public. Media request-ledger work is deferred to Stage 5.
 - Set up encrypted database backups and an initial restore rehearsal. Confirm what a deletion means while a backup still contains older data.
