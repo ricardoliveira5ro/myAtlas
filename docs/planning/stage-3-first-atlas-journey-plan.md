@@ -1,6 +1,6 @@
 # Stage 3 — Deliver the first complete Atlas journey (detailed plan)
 
-**Status:** Ready for owner review
+**Status:** In progress — M0 done (2026-12-17)
 **Source:** [`ROADMAP.md`](../ROADMAP.md) §8 (Stage 3) and [`TECHNICAL_DESIGN.md`](../TECHNICAL_DESIGN.md) §§7–14
 **Product concept:** [`IDEA.md`](../IDEA.md)
 **Previous stages:** [`stage-1-foundation-plan.md`](stage-1-foundation-plan.md), [`stage-2-deployment-plan.md`](stage-2-deployment-plan.md)
@@ -32,7 +32,7 @@ This plan is written so that one developer or coding agent can work through it t
 | --- | --- | --- |
 | Public profile composition | **The web server looks up the handle through Account, then calls Atlas by account ID.** Next.js calls `GET /api/v1/identity/public/profiles/{handle}` to get the `accountId` and availability, then calls Atlas public routes keyed by `accountId`. | Stage 3 has **no service-to-service calls for reads**. Atlas never stores handles. This **changes TECHNICAL_DESIGN §7.4 / §9.3**: Atlas public routes become `/api/v1/atlas/public/accounts/{accountId}/…` instead of `/public/profiles/{handle}/…`. Record it in ADR-0008 and update the technical design. |
 | Access-token verification | **Asymmetric signing with a JWKS endpoint.** Account signs access JWTs with a private key (ES256 recommended; RS256 acceptable). It publishes the public keys at `GET /api/v1/identity/.well-known/jwks.json`. Atlas, Media and Social verify tokens locally from that JWKS. | Only Account can mint tokens. Keys can be rotated by publishing two `kid`s at once. Record in ADR-0009. |
-| First catalogue import | **A few test countries first**, from GeoNames: Portugal, Spain, France, United Kingdom, United States and Japan. Audit them, then expand. | The schema and search ranking are tuned on data you can inspect by hand. Expansion is a later, repeatable import. Record the mapping rules in ADR-0010. |
+| Place catalogue | **A city is a municipality with a real border, from OpenStreetMap** (dated Geofabrik extracts). **Portugal first**; every other country is audited and added to the ADR-0010 level table before import. One pipeline produces the catalogue CSV and the city-border map tiles with the same IDs. | GeoNames was audited and rejected: points only, and no clean rule separated towns from neighbourhoods. See ADR-0010 and `data/place-import/AUDIT.md`. |
 | Public access during the stage | **Registration stays closed until the usable-slice checks pass.** A registration gate (`closed` / `allowlist` / `open`) is set by configuration. | You can merge to `main` at any time. Production allows only allowlisted emails until M10 opens it. |
 
 ### 2.2 Defaults chosen by this plan (change any before starting the work)
@@ -49,7 +49,7 @@ These fill in items that TECHNICAL_DESIGN §4 leaves open. Each is a safe, rever
 | Rate limiting | An in-memory token bucket per instance (Bucket4j or similar) on register, sign-in, resend verification, password reset and place search, keyed by IP and, where relevant, by normalized email. | Free, and there is only one instance per service. |
 | Shared security code | One small Maven module, `services/platform-security` (JWT resource-server config, CSRF double-submit check, problem-JSON 401/403 handlers). Atlas, Media and Social depend on it. | Avoids copying security code three times. It shares **no persistence**, so ADR-0004 still holds. |
 | CSRF across services | Double-submit cookie. Account issues a readable `__Host-XSRF-TOKEN` cookie (`GET /auth/csrf`). Every service checks that the `X-XSRF-TOKEN` header equals the cookie value and that `Origin` is the app origin. | Works without state across services on the same origin. |
-| Search technology | PostgreSQL `pg_trgm` + `unaccent` over normalized names and aliases. Ranking: exact match, then prefix match, then trigram similarity, then population. | No new infrastructure. Adds a `population` column (not in TECHNICAL_DESIGN §8.2). |
+| Search technology | PostgreSQL `pg_trgm` + `unaccent` over normalized names and aliases. Ranking: exact match, then prefix match, then trigram similarity, then population (OSM `population` tag, when present). | No new infrastructure. Adds a nullable `population` column (not in TECHNICAL_DESIGN §8.2). |
 | Country boundaries | Natural Earth 1:110m admin-0 GeoJSON in `apps/web/public/map-data/`. Join on **`ADM0_A3`** (Natural Earth's own codes), not `ISO_A3`: some countries (France, Norway) have `-99` in `ISO_A3`. Atlas maps ISO alpha-3 to the asset's code in one tested table. | Known Natural Earth quirk. |
 | Tiles | OpenFreeMap style URL from an environment variable, attribution always visible. | TECHNICAL_DESIGN §13 (D-021). |
 | Internal routes | Service-to-service endpoints live under `/internal/**`. Caddy never routes them (they fall to the web catch-all and return 404). They are called only over the private network. | Keeps internal APIs off the public surface. |
@@ -83,6 +83,7 @@ flowchart TD
   M3 --> M4
   M1 --> M5[M5 Web foundation and auth screens]
   M5 --> M6[M6 Map]
+  M3 --> M6
   M4 --> M7[M7 Owner visit flows]
   M6 --> M7
   M4 --> M8[M8 Public profile pages]
@@ -104,23 +105,19 @@ Each task lists a **Deliverable** and an **Acceptance** check.
 
 ### M0 — Decisions, ADRs, and catalogue audit
 
-- **M0.1 — ADR-0008: Public profile composition.**
+- **M0.1 — ADR-0008: Public profile composition.** ✅ Done.
   - Deliverable: `docs/adr/ADR-0008-public-profile-composition.md`. Covers: Next.js looks up the handle through Account, Atlas public routes are keyed by `accountId`, and Atlas has no knowledge of handles. Also records that hiding deleted profiles is enforced by Account's availability response. Raw Atlas reads by `accountId` may still return data until the Atlas cleanup job finishes (accepted, because all content was public). Update TECHNICAL_DESIGN §7.4, §9.1 and §9.3 to match.
   - Acceptance: the ADR is merged, and the technical design has no remaining `atlas/public/profiles/{handle}` routes.
-- **M0.2 — ADR-0009: Access-token signing and verification.**
+- **M0.2 — ADR-0009: Access-token signing and verification.** ✅ Done.
   - Deliverable: algorithm (ES256), claims (`iss`, `aud`, `sub`, `iat`, `exp`, `jti`, `kid` header), access-token lifetime (10 min), refresh-token lifetime (30 days, rotating, family revoked on reuse). Also: where the private key lives (mounted secret file, never in the image or Git), JWKS URL and caching, and the rotation procedure (publish new `kid` → switch signing → remove old `kid` after 15 min).
   - Acceptance: the ADR is merged. The rotation steps are copied into the runbook in M9.
-- **M0.3 — ADR-0010: Catalogue source and mapping rules (draft, completed by M0.4).**
-  - Deliverable: GeoNames per-country dumps (`PT.zip`, `ES.zip`, …), `admin1CodesASCII.txt`, `admin2Codes.txt`, `countryInfo.txt`, `alternateNamesV2` (English names and aliases only). Includes the licence and attribution (CC BY 4.0) and which feature codes become `CITY` or `MUNICIPALITY`.
-  - Acceptance: drafted. Finalized after the audit.
-- **M0.4 — Catalogue audit.**
-  - Deliverable: a script `data/place-import/audit/` (Python or a JShell/Java CLI) that loads the six countries into a throwaway local table and prints the cases below. Write the findings up in `data/place-import/AUDIT.md`.
-    - Lisbon: one obvious result with the right admin context; no confusing duplicates.
-    - Porto vs Vila Nova de Gaia; Sintra (municipality vs town); a small Portuguese village and the municipality it should resolve to.
-    - A Spanish municipality, Paris (city vs arrondissements), London (city vs boroughs), Springfield (many in the US), a Japanese municipality (`-shi`, `-machi`).
-    - Duplicate count: places in the same country with the same English name.
-  - Decide in the audit: the feature-code allowlist (starting point: `PPLC`, `PPLA`, `PPLA2`, `PPLA3`, `PPL` with population ≥ some threshold, `PPLA4` per country), a minimum population, and how to tell `CITY` from `MUNICIPALITY` in each test country.
-  - Acceptance: AUDIT.md answers every case above, and ADR-0010 is final. If the data can't support the city/municipality rule, **stop and revise the plan** (ROADMAP §5 exit check).
+- **M0.3 — ADR-0010: Catalogue source and mapping rules.** ✅ Done.
+  - Deliverable: [`ADR-0010`](../adr/ADR-0010-place-catalogue-source.md). Source: OpenStreetMap administrative boundaries from dated Geofabrik extracts (ODbL). A city is the boundary at the country's city level (per-country table), inside the country. Place UUID = UUIDv5 of the OSM relation ID. One pipeline writes `places.csv` and `cities.pmtiles`. The `CITY`/`MUNICIPALITY` split is dropped.
+  - Acceptance: the ADR is accepted for Portugal.
+- **M0.4 — Catalogue audit.** ✅ Done for Portugal.
+  - Deliverable: [`data/place-import/audit/audit_boundaries.py`](../../data/place-import/audit/audit_boundaries.py) and [`data/place-import/AUDIT.md`](../../data/place-import/AUDIT.md). Cases covered: Lisbon, Setúbal, Sintra, Porto vs Vila Nova de Gaia, Albufeira, the Azores and Madeira, duplicate names (Calheta, Lagoa), and villages and neighbourhoods resolving to one city (Campanhã → Porto, Belém → Lisbon).
+  - Result: Portugal's city level is `admin_level` 7, with exactly 308 cities; region = level 6, else level 4.
+  - Every further country (Spain, France, UK, US, Japan, …) repeats this audit and adds a row to the ADR-0010 table before it is imported. Known cases to check then: Paris (arrondissements), London (boroughs), US places without municipal government, Japanese `-shi`/`-machi`.
 
 ### M1 — Account service
 
@@ -175,13 +172,16 @@ Schema and endpoints follow TECHNICAL_DESIGN §8.1 / §9.2 unless a line here sa
   - Deliverable: add `pg_trgm` and `unaccent` to the PostGIS provisioning (`infra/compose/postgres-init` and the local equivalent), plus a fail-early check in a new migration, as with PostGIS in V1.
   - Acceptance: local and Testcontainers DBs have both extensions; the migration fails clearly without them. (For production, see M9.2.)
 - **M3.2 — Catalogue schema.**
-  - Deliverable: `countries` (with `boundary` nullable for now), `places` (+ `population`, `name_normalized`), `place_aliases`, `catalog_imports`, per TECHNICAL_DESIGN §8.2. GIN trigram indexes on the normalized names and aliases.
+  - Deliverable: `countries` (with `boundary` nullable for now), `places` (+ `population NULL`, `name_normalized`; no `place_type`, per ADR-0010), `place_aliases`, `catalog_imports`, per TECHNICAL_DESIGN §8.2. GIN trigram indexes on the normalized names and aliases.
   - Acceptance: migration applies; `validate` passes.
+- **M3.3a — Catalogue pipeline.**
+  - Deliverable: a script in `data/place-import/` that takes a dated Geofabrik extract and the ADR-0010 level table and writes, from one run, `places.csv` (UUID, OSM relation ID, Wikidata ID, display name, aliases, country iso2/iso3, region, point on surface, population) and `cities.pmtiles` (city borders carrying the same UUID and name). It also writes a small `countries.csv` (iso2, iso3, English name) for the countries in the run.
+  - Acceptance: running it twice on the same extract gives byte-identical CSVs and the same UUIDs; for Portugal it produces 308 cities, and the tile file and CSV contain the same IDs.
 - **M3.3 — Import command.**
-  - Deliverable: a Spring Boot command in the Atlas service, started with `--spring.profiles.active=import` and `ATLAS_IMPORT_DIR`. It reads the GeoNames files from M0.3, applies the ADR-0010 rules and upserts by `(source_name, source_id)`. It retires records that have disappeared instead of deleting them, and writes a `catalog_imports` row with counts. Countries come from `countryInfo.txt` (iso2, iso3, English name). The import never runs automatically.
+  - Deliverable: a Spring Boot command in the Atlas service, started with `--spring.profiles.active=import` and `ATLAS_IMPORT_DIR`. It reads `places.csv` and `countries.csv` from M3.3a and upserts by `(source_name, source_id)`, keeping the pipeline's UUID. It retires records that have disappeared instead of deleting them, and writes a `catalog_imports` row with the source release and counts. The import never runs automatically.
   - Acceptance: running it twice gives the same row counts and the same UUIDs. A source record removed between runs is marked `active=false`.
 - **M3.4 — Search endpoint.**
-  - Deliverable: `GET /api/v1/atlas/places/search?q=&country=&limit=` (anonymous, rate-limited, `q` at least 2 characters, limit up to 20). Ranking as set in §2.2. Each result: `id`, `name`, `placeType`, `admin1Name`, `admin2Name`, `countryIso2`, `countryName`, `lat`, `lon`. Cursor pagination is not needed while the limit is capped at 20; say so in the OpenAPI description.
+  - Deliverable: `GET /api/v1/atlas/places/search?q=&country=&limit=` (anonymous, rate-limited, `q` at least 2 characters, limit up to 20). Ranking as set in §2.2. Each result: `id`, `name`, `regionName`, `countryIso2`, `countryName`, `lat`, `lon`. Cursor pagination is not needed while the limit is capped at 20; say so in the OpenAPI description.
   - Acceptance: a test that runs the M0.4 audit queries as assertions. "Lisbon" returns Lisbon, Portugal first. Accents and case are ignored.
 - **M3.5 — Place details.**
   - Deliverable: `GET /api/v1/atlas/places/{placeId}`.
@@ -233,11 +233,14 @@ Schema and endpoints follow TECHNICAL_DESIGN §8.1 / §9.2 unless a line here sa
   - Deliverable: Natural Earth 110m admin-0 GeoJSON, reduced to the `ADM0_A3`, `ISO_A2_EH` and `NAME_EN` properties, at `apps/web/public/map-data/countries-110m.geojson`. Version, source and licence go in a `README` beside it.
   - Acceptance: the file is under roughly 1 MB gzipped, and a test checks that every country in the test-country list has a feature.
 - **M6.2 — Map component.**
-  - Deliverable: a client-only MapLibre component (`dynamic(..., { ssr: false })`) that uses the OpenFreeMap style from `NEXT_PUBLIC_MAP_STYLE_URL`, a GeoJSON country layer with `promoteId: ADM0_A3`, and `feature-state` for `visited`, `hover`, `selected`. Visited countries also get a pattern or outline, so colour isn't the only signal. Clicking a country selects it. Attribution for OpenFreeMap, OpenStreetMap, Natural Earth and GeoNames is always shown.
+  - Deliverable: a client-only MapLibre component (`dynamic(..., { ssr: false })`) that uses the OpenFreeMap style from `NEXT_PUBLIC_MAP_STYLE_URL`, a GeoJSON country layer with `promoteId: ADM0_A3`, and `feature-state` for `visited`, `hover`, `selected`. Visited countries also get a pattern or outline, so colour isn't the only signal. Clicking a country selects it. Attribution for OpenFreeMap, OpenStreetMap ("© OpenStreetMap contributors", ODbL) and Natural Earth is always shown.
   - Acceptance: visited codes passed in as props colour the right countries. France and Norway show correctly (the `-99` problem).
 - **M6.3 — Fallbacks.**
   - Deliverable: WebGL detection. Without WebGL, or if the tiles fail, show the accessible country list on its own with a notice. The list view (countries → places) is always available as a toggle next to the map.
   - Acceptance: with WebGL turned off in the browser, the list appears and remains fully usable.
+- **M6.4 — Country view with city borders.**
+  - Deliverable: selecting a country zooms the map to it and shows its cities from `cities.pmtiles` (M3.3a), served as a static file. Each city is drawn with its real border and name; visited cities are coloured by ID, with an outline or pattern as well as colour. Clicking a city opens its page.
+  - Acceptance: Portugal shows 308 city shapes; Lisbon and Setúbal are separate, and a visited Setúbal is the only Setúbal shape highlighted.
 
 ### M7 — Owner visit flows
 
@@ -273,7 +276,7 @@ Schema and endpoints follow TECHNICAL_DESIGN §8.1 / §9.2 unless a line here sa
   - Deliverable: init scripts only run on a fresh volume, so write a runbook step that runs `CREATE EXTENSION IF NOT EXISTS pg_trgm; CREATE EXTENSION IF NOT EXISTS unaccent;` in `atlas_db` as the admin role **before** the M3.1 migration is deployed.
   - Acceptance: the extensions exist in production, and the M3.1 migration applies.
 - **M9.3 — Production catalogue import.**
-  - Deliverable: a runbook procedure to copy the GeoNames files to instance 2 and run the Atlas import profile as a one-off container (`docker compose run --rm atlas …`). Check memory use on the 1 GB host first; if needed, import locally and restore that table set with `pg_dump`.
+  - Deliverable: a runbook procedure to run the M3.3a pipeline locally, copy `places.csv`/`countries.csv` to instance 2 and run the Atlas import profile as a one-off container (`docker compose run --rm atlas …`), and publish `cities.pmtiles` from the same run with the web app. Check memory use on the 1 GB host first; if needed, import locally and restore that table set with `pg_dump`.
   - Acceptance: the `catalog_imports` row in production shows the expected counts, and search works on the live site.
 - **M9.4 — Runbook and observability updates.**
   - Deliverable: runbook sections for key rotation, the registration gate, catalogue import, and the deletion job backlog. Add metrics or log lines for sign-in failures, email send failures and failed deletion jobs.
@@ -305,7 +308,7 @@ Schema and endpoints follow TECHNICAL_DESIGN §8.1 / §9.2 unless a line here sa
 
 - Memories (Stage 4), media (Stage 5), social connections (Stage 7), statistics (Stage 8).
 - Handle renames, social preview images, a full sitemap, abuse reporting (Stage 6).
-- Catalogue countries beyond the six test countries. A later import adds them after this stage, once the ADR-0010 rules have held up.
+- Catalogue countries beyond Portugal. Each is added after its own audit and ADR-0010 table row.
 - Map polish beyond what's needed for clarity and accessibility.
 - Email change, two-factor authentication, OAuth sign-in (D-010).
 
@@ -315,7 +318,7 @@ Schema and endpoints follow TECHNICAL_DESIGN §8.1 / §9.2 unless a line here sa
 
 | Risk | Signal | Response |
 | --- | --- | --- |
-| GeoNames can't represent municipalities cleanly in a test country | M0.4 audit cases fail | Narrow `MUNICIPALITY` to the countries where it works, treat the rest as `CITY` only, and record it in ADR-0010. Don't hand-edit records. |
+| OSM boundaries don't match "city" cleanly in a new country | Its audit cases fail (for example London boroughs) | Pick a different level for that country, or leave it out until it can be handled; record it in the ADR-0010 table. Don't hand-edit records. |
 | Argon2id is too slow on the E2.1.Micro | Sign-in p95 > 1 s in the M1.6 benchmark | Lower memory cost within OWASP's alternative parameter sets and keep the rate limits; document the choice. |
 | Import runs out of memory on instance 2 | OOM during M9.3 | Import locally and transfer the catalogue tables with `pg_dump`/`pg_restore` (the procedure goes in the runbook). |
 | OpenFreeMap is unavailable | Tiles fail | The M6.3 fallback already covers this; the profile stays usable as a list. |

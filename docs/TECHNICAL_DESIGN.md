@@ -20,8 +20,8 @@ This document is the implementation handoff for My Atlas. A developer or coding 
 - Email verification is required.
 - Users can delete their Atlas and its content.
 - Photos, videos, memories, and other user content are public. Media uploads have both per-file and per-account limits compatible with the €0 hosting constraint; exact numeric limits are open.
-- Users add cities and municipalities from a searchable place catalogue. A place is a single canonical catalogue entry associated with a country; users do not mark countries directly and cannot create arbitrary catalogue entries.
-- If a small town or village is not present in the catalogue, the user selects its associated city or municipality.
+- Users add cities from a searchable place catalogue. A city is a single canonical catalogue entry with a real administrative border (usually the municipality; see ADR-0010) associated with a country; users do not mark countries directly and cannot create arbitrary catalogue entries.
+- Small towns, villages, and neighbourhoods are not catalogue entries; the user selects the city whose border contains them.
 - Users can record multiple visits to the same place. Each visit has a start date and an end date, stored as calendar dates with no time-of-day. A place is considered visited after its first recorded visit; its country is considered visited when at least one of that user's places in that country has a recorded visit.
 - Repeated-visit records use start and end calendar dates with no time-of-day component. They are not a first-class Trip concept.
 - Memories and media belong to a city and may optionally link to a specific dated visit. City galleries include all their content; country pages aggregate content from their cities without storing duplicate copies.
@@ -80,7 +80,7 @@ flowchart TD
 **Service boundaries proposed:**
 
 - **Account and Identity:** email/password credentials, email verification, password recovery, and unique public handles.
-- **Atlas:** canonical city/municipality catalogue, user place visits, memories, country derivation, and public place/profile reads. A separate statistics service is not proposed until concrete statistics are defined.
+- **Atlas:** canonical city catalogue, user place visits, memories, country derivation, and public place/profile reads. A separate statistics service is not proposed until concrete statistics are defined.
 - **Media:** upload authorization, media metadata, image/video processing, and object-storage lifecycle.
 - **Social and Comparison:** friend relationships and travel comparisons. The product still excludes a content feed.
 
@@ -99,7 +99,7 @@ These are recommended defaults for the implementation handoff; version pins shou
 - **Map renderer:** MapLibre GL JS.
 - **Country boundaries:** Natural Earth 1:110m country polygons, vendored as a versioned/simplified GeoJSON asset under `apps/web/public/map-data/`, joined to Atlas responses by ISO 3166-1 alpha-3 code. Keep the source release and attribution alongside the asset.
 - **Basemap tiles:** OpenFreeMap public tiles. The owner accepts the no-warranty availability limitation; keep the tile source configurable and replaceable.
-- **Place catalogue:** GeoNames as the initial global source, with English display names and imported city/municipality records where the source classification supports them. Catalogue coverage and municipality parent mapping remain explicit data-quality concerns; do not accept arbitrary user-created places.
+- **Place catalogue:** OpenStreetMap administrative boundaries from dated Geofabrik per-country extracts (ADR-0010). One pipeline produces the Atlas catalogue CSV and the city-border map tiles from the same data, with the same IDs. The city level is chosen per country after an audit; do not accept arbitrary user-created places.
 - **Media binary storage:** OCI Object Storage, constrained by confirmed Always Free quotas. Store metadata and authorization in the Media service; keep the bucket write-protected from anonymous users.
 - **Ingress and TLS:** Caddy as the public HTTPS reverse proxy.
 - **Deployment:** OCI Ampere A1 Always Free VM, Docker Engine and Docker Compose. No Kubernetes, service mesh, or paid managed services while the €0 constraint applies.
@@ -120,7 +120,6 @@ These are recommended defaults for the implementation handoff; version pins shou
 
 - Final OCI home region and confirmation of actual Always Free compute, Object Storage, and Email Delivery quotas in the tenancy.
 - Acceptance of the proposed 40,000 Object Storage API-call application ceiling and degraded-media behavior after a monthly sub-budget is reached.
-- Final catalogue data source and a coverage audit for city/municipality types and parent-locality relationships.
 - Exact free email provider and sender-domain configuration. OCI Email Delivery's published Always Free and generic service-limit tables conflict; verify the account quota before relying on it.
 - Public hostname/domain. A stable HTTPS hostname is required for the requested `/@handle` URLs; ownership or a free-subdomain option has not been confirmed.
 - Handle rename policy and final reserved-handle list. Recommended default is permanent old-handle redirects.
@@ -141,7 +140,7 @@ These are recommended defaults for the implementation handoff; version pins shou
 - Publicly indexable profiles and user-uploaded media affect frontend rendering, abuse prevention, bandwidth, storage, and content-removal design.
 - The product's map and place hierarchy requires a source of geographic boundaries and place identifiers that can be used legally and reliably.
 - Open-source renderer choice does not resolve tile hosting. A free public tile service can keep costs at €0 but may provide no service-level availability guarantee.
-- GeoNames can provide a broad baseline for populated places, but catalogue completeness and municipality hierarchy must be assessed before it becomes the canonical catalogue.
+- OpenStreetMap `admin_level` numbers mean different things in each country. Each country's city level must be audited (ADR-0010 level table) before it is imported.
 
 ## 6. Decision log
 
@@ -172,6 +171,9 @@ These are recommended defaults for the implementation handoff; version pins shou
 | D-023 | App interface and default place-name display are English | Confirmed; user-authored content language policy open |
 | D-024 | Media model supports photos and videos; per-file and per-account limits are required | Confirmed; numeric limits open |
 | D-025 | Media and memories may optionally link to a dated city visit while remaining city-owned | Confirmed |
+| D-026 | Public profiles are composed by Next.js: handle → `accountId` via Identity, then resource services keyed by `accountId` (ADR-0008) | Confirmed |
+| D-027 | Access JWTs are ES256-signed by Identity and verified locally by other services through a JWKS endpoint (ADR-0009) | Confirmed |
+| D-028 | The place catalogue and city-border map tiles come from OpenStreetMap administrative boundaries (Geofabrik extracts) through one pipeline; city level chosen per country after an audit (ADR-0010) | Confirmed for Portugal |
 
 ## 7. Domain behavior and invariants
 
@@ -185,7 +187,7 @@ These are recommended defaults for the implementation handoff; version pins shou
 
 ### 7.2 Places, visits, and country coloring
 
-- The place catalogue is read-only to end users. It contains canonical city and municipality records with an English label, country, coordinates, place type, and source identity.
+- The place catalogue is read-only to end users. It contains canonical city records (ADR-0010) with a display name (`name:en`, else the local name), country, region, a point inside the city, and source identity.
 - A user selects a catalogue place and records one or more visits. A visit has `startDate` and `endDate`, both calendar dates without times; dates are inclusive and `endDate >= startDate`.
 - A future-dated visit is rejected. Wishlist/planned places are a separate concept and are not represented as completed visits.
 - The same place can have multiple visit records, including separate visits in the same year. Visits have independent UUIDs; do not impose uniqueness on account/place/date ranges or merge overlapping ranges automatically. The place is shown as visited if at least one visit exists.
@@ -195,9 +197,9 @@ These are recommended defaults for the implementation handoff; version pins shou
 
 ### 7.3 Memories and galleries
 
-- A memory is a short text item owned by a user and a city/municipality. It may optionally reference one visit at the same place.
-- A media asset is owned by a user and a city/municipality, and may optionally reference one visit at the same place.
-- The city/municipality gallery returns all media for that place, regardless of visit link. A country gallery aggregates media and memories for all places in the country. Aggregation returns references; it does not copy records.
+- A memory is a short text item owned by a user and a city. It may optionally reference one visit at the same place.
+- A media asset is owned by a user and a city, and may optionally reference one visit at the same place.
+- The city gallery returns all media for that place, regardless of visit link. A country gallery aggregates media and memories for all places in the country. Aggregation returns references; it does not copy records.
 - Country-only memories and media are not included in the current model because the user has placed content at the city level.
 - User statistics are computed from canonical records. Do not persist speculative totals or give an aggregate an implied “trip count.” The exact statistics are deferred to product definition.
 
@@ -205,7 +207,7 @@ These are recommended defaults for the implementation handoff; version pins shou
 
 - Handles are globally unique, case-insensitive, URL-safe slugs. Store both the entered display form and a normalized lowercase form; uniqueness is enforced on the normalized value.
 - Recommended validation: 3–30 characters, lowercase ASCII letters, digits, and single hyphens; no leading/trailing hyphen; reserved route and service names are blocked.
-- The public route is `/@<handle>`. Public Atlas API routes use `/api/v1/atlas/public/profiles/<handle>`; identity summary routes use `/api/v1/identity/public/profiles/<handle>`.
+- The public route is `/@<handle>`. The identity summary route `/api/v1/identity/public/profiles/<handle>` resolves a handle to an account ID and availability; public Atlas API routes are keyed by account ID (`/api/v1/atlas/public/accounts/<accountId>`) and Atlas never stores handles (ADR-0008).
 - Handle rename policy remains open. Until decided, implement a handle-history table and redirect old handles to the current handle; do not silently reuse old handles.
 
 ## 8. Service ownership and data model
@@ -237,7 +239,7 @@ Recommended tables:
 | Table | Important fields and constraints |
 | --- | --- |
 | `countries` | `iso2 CHAR(2) PK`, `iso3 CHAR(3) UNIQUE`, `name_en`, `active`, `boundary geometry(MultiPolygon, 4326)`; GiST index on `boundary`; source attribution/version stored with catalog import metadata |
-| `places` | `id UUID PK`, `source_name`, `source_id`, `place_type` (`CITY`, `MUNICIPALITY`), `name_en`, `country_iso2 FK`, `country_iso3`, `admin1_name NULL`, `admin2_name NULL`, `location geography(Point, 4326)`, `active`, unique `(source_name, source_id)`; GiST index on `location` |
+| `places` | `id UUID PK` (UUIDv5 of the source ID, shared with the map tiles; ADR-0010), `source_name`, `source_id`, `wikidata_id NULL`, `name_en`, `country_iso2 FK`, `country_iso3`, `region_name NULL`, `location geography(Point, 4326)` (point on surface), `active`, unique `(source_name, source_id)`; GiST index on `location`; no border geometry |
 | `place_aliases` | `id UUID PK`, `place_id FK`, `alias_en`, `normalized_alias`; unique `(place_id, normalized_alias)` |
 | `place_visits` | `id UUID PK`, `account_id UUID` (external identity), `place_id FK`, `start_date DATE`, `end_date DATE`, `created_at`, `updated_at`; check `end_date >= start_date`; index `(account_id, place_id, start_date, id)`; no unique constraint on date ranges |
 | `memories` | `id UUID PK`, `account_id UUID`, `place_id FK`, `visit_id UUID NULL`, `title VARCHAR(120) NULL`, `body TEXT` (1–5,000 chars), `created_at`, `updated_at`; visit must belong to same account and place |
@@ -282,7 +284,7 @@ Recommended initial relation table: `connections(id UUID PK, account_low_id UUID
 - Errors use `application/problem+json` with `type`, `title`, `status`, `detail`, `instance`, and a stable application `code` extension.
 - Do not return database names, stack traces, raw provider responses, passwords, tokens, or storage credentials.
 - Keep the published OpenAPI contract in each service directory. Generate/validate clients from contracts; do not hand-maintain duplicate request types in TypeScript.
-- Identity owns account state and authentication only. Next.js assembles a public profile by requesting identity, Atlas, and media public representations; Identity does not query other service databases.
+- Identity owns account state and authentication only. Next.js assembles a public profile: it resolves the handle through Identity to an `accountId`, then requests Atlas (and later Media) public representations keyed by that `accountId` (ADR-0008). Identity does not query other service databases, and resource services never store handles.
 
 ### 9.2 Account and Identity endpoints
 
@@ -299,7 +301,7 @@ Recommended initial relation table: `connections(id UUID PK, account_low_id UUID
 | `GET /api/v1/identity/auth/csrf` | Obtain CSRF token | Establish/return the Spring Security CSRF token used in `X-CSRF-TOKEN` for subsequent mutations. |
 | `GET /api/v1/identity/me` | Current account | Requires valid session; returns account ID, handle, and verified status, never email unless the user is in account settings. |
 | `DELETE /api/v1/identity/me` | Delete account | Immediately hides public profile, starts idempotent deletion workflow across services, revokes sessions. |
-| `GET /api/v1/identity/public/profiles/{handle}` | Public identity summary | Returns canonical handle and whether the profile is publicly available; no Atlas data or login email. |
+| `GET /api/v1/identity/public/profiles/{handle}` | Public identity summary | Returns `accountId`, canonical handle, and whether the profile is publicly available; 404 for unknown, pending, deletion-pending, or deleted accounts; no Atlas data or login email. |
 
 ### 9.3 Atlas endpoints
 
@@ -307,9 +309,9 @@ Recommended initial relation table: `connections(id UUID PK, account_low_id UUID
 | --- | --- | --- |
 | `GET /api/v1/atlas/places/search?q=&country=&cursor=&limit=` | Search catalogue | English labels; aliases may match; results include canonical label, type, country, administrative context, and coordinates. Never create a place from search. |
 | `GET /api/v1/atlas/places/{placeId}` | Place details | Returns canonical place and country context. |
-| `GET /api/v1/atlas/public/profiles/{handle}/atlas` | Public map data | Returns visited country codes and visited place summaries, grouped or pageable. |
-| `GET /api/v1/atlas/public/profiles/{handle}/countries/{iso2}` | Country page | Returns country identity, visited places, date ranges, and aggregated Atlas-owned memories. |
-| `GET /api/v1/atlas/public/profiles/{handle}/places/{placeId}` | City/municipality page | Returns place identity, visits, memories, and media references. |
+| `GET /api/v1/atlas/public/accounts/{accountId}/atlas` | Public map data | Returns visited country codes and visited place summaries, grouped or pageable. |
+| `GET /api/v1/atlas/public/accounts/{accountId}/countries/{iso2}` | Country page | Returns country identity, visited places, date ranges, and aggregated Atlas-owned memories. |
+| `GET /api/v1/atlas/public/accounts/{accountId}/places/{placeId}` | City page | Returns place identity, visits, memories, and media references. |
 | `GET /api/v1/atlas/me/places/{placeId}/visits` | Owner visit list | Authenticated owner only. |
 | `POST /api/v1/atlas/me/places/{placeId}/visits` | Add visit | Body: `startDate`, `endDate`; reject future end date, invalid ordering, inactive place, or unverified account. |
 | `PATCH /api/v1/atlas/me/visits/{visitId}` | Edit visit | Owner only; revalidate dates and memory/media references. |
@@ -325,7 +327,7 @@ Recommended initial relation table: `connections(id UUID PK, account_low_id UUID
 | `POST /api/v1/media/me/uploads` | Reserve an upload | Authenticated owner; input has place ID, optional visit ID, file name, declared type, and declared size. Check per-file, per-account, global storage, and monthly Object Storage request budgets; return media ID and same-origin content endpoint. |
 | `PUT /api/v1/media/me/{mediaId}/content` | Upload binary | Stream `application/octet-stream` through Media to OCI without buffering the full file in Java heap. Enforce declared and measured size, inspect signature, calculate checksum, and enqueue validation/variant generation. |
 | `GET /api/v1/media/me/{mediaId}` | Owner upload status | Returns processing status and retryable failure code. |
-| `GET /api/v1/media/public/profiles/{handle}/gallery` | Public gallery | Cursor-paginated, can filter by country, place, and visit; returns only `READY` assets. |
+| `GET /api/v1/media/public/accounts/{accountId}/gallery` | Public gallery | Cursor-paginated, can filter by country, place, and visit; returns only `READY` assets. |
 | `GET /api/v1/media/public/assets/{mediaId}` | Public asset metadata | Returns variant metadata and same-origin Media API URLs; never returns private object keys or OCI URLs. |
 | `GET /api/v1/media/public/assets/{mediaId}/variants/{variant}` | Public binary | Media enforces per-IP/monthly request budgets, reads the private object, and streams it to the browser. Never expose an Object Storage URL. Variant IDs are immutable; return a bounded `Cache-Control: public, max-age=3600` header. |
 | `DELETE /api/v1/media/me/{mediaId}` | Delete media | Mark unavailable first, delete variants and original object, release quota, then complete. Idempotent. |
@@ -373,9 +375,8 @@ Search places:
     {
       "id": "8a70a4d5-f2cb-4bd2-ae6b-c8e546012ed3",
       "name": "Lisbon",
-      "type": "CITY",
       "country": { "code": "PT", "name": "Portugal" },
-      "administrativeContext": "Lisbon District",
+      "regionName": "Lisbon",
       "latitude": 38.7223,
       "longitude": -9.1393
     }
@@ -413,7 +414,7 @@ Limits to enforce in the API: handle 3–30 characters; password 15–128 charac
 
 ### 10.2 Add a visit and color the map
 
-1. Signed-in user searches the read-only place catalogue and selects one canonical city/municipality.
+1. Signed-in user searches the read-only place catalogue and selects one canonical city.
 2. User enters `startDate` and `endDate`; the web app sends them as `YYYY-MM-DD`.
 3. Atlas validates ownership, verification, place status, `endDate >= startDate`, and that the completed visit does not end in the future.
 4. Atlas stores a `place_visits` row. The place and country visited states are derived from the existence of visits; no duplicated visited booleans are written.
@@ -440,7 +441,7 @@ sequenceDiagram
 
 ### 10.3 Upload photo or video
 
-1. Owner chooses a city/municipality and may associate the item with a visit at that same place.
+1. Owner chooses a city and may associate the item with a visit at that same place.
 2. Media checks authentication, place/visit association through Atlas, content type allowlist, file size, item count, account quota, global storage budget, and monthly object-request budget.
 3. Media reserves the account/global storage quota and request budget, creates an unguessable private object key, and returns an upload ID.
 4. Browser streams the binary with `PUT /api/v1/media/me/{mediaId}/content`. Caddy streams the request to Media; Media uses a bounded buffer and OCI SDK to write to the private bucket, never holding the full file in Java heap or exposing OCI credentials.
@@ -466,7 +467,7 @@ sequenceDiagram
 - Because auth uses cookies, all state-changing routes require CSRF protection and same-origin `Origin` validation. `GET` routes must never mutate state. SameSite is defense in depth, not a replacement for CSRF tokens.
 - Require HTTPS at Caddy. Enable HSTS after domain/TLS deployment is stable. Redirect HTTP to HTTPS.
 - Public read routes may be anonymous. All writes verify token, active/verified account, and ownership. Add rate limits for login, register, email resend, reset, place search, and upload-initiation endpoints.
-- Require a valid JWT for every owner mutation. Services validate signature, issuer, audience, expiry, and verified-account claim locally; Identity revokes refresh sessions, while the short access-token lifetime bounds revocation delay. Public profile reads additionally check an account deletion tombstone so deleted profiles are hidden before service cleanup completes.
+- Require a valid JWT for every owner mutation. Services validate signature, issuer, audience, and expiry locally against Identity's JWKS (ES256; ADR-0009). Only verified (`ACTIVE`) accounts receive sessions, so no separate verified claim is needed. Identity revokes refresh sessions, while the short access-token lifetime bounds revocation delay. Public profiles are hidden before service cleanup completes because Identity's public profile lookup returns 404 for deletion-pending accounts (ADR-0008).
 - Use parameterized SQL/JPA binding; validate and encode user text at rendering boundaries. Apply content security policy and render memories as plain text with preserved line breaks; do not accept HTML or Markdown in the initial content model.
 - Restrict image/video MIME types using file signatures, not only browser-supplied content types. Never serve untrusted HTML, SVG, or executable files inline.
 - No secrets in Git. Local `.env` files are ignored; production secrets are read from OCI Vault or mounted runtime secrets. Rotate email credentials, database passwords, and JWT signing keys.
@@ -502,10 +503,11 @@ Use a private media bucket for originals and variants, and a separate private bu
 - The visited-country overlay uses the versioned Natural Earth GeoJSON asset served by Next.js at `/map-data/countries-110m.geojson`; join features to Atlas's ISO alpha-3 `visitedCountryCodes`. The map API returns codes, not full geometries.
 - Country fill colors are driven by `visitedCountryCodes` using MapLibre feature state; unvisited, visited, selected, and hover/focus states must be visually distinct and accessible without color alone.
 - Use a searchable catalogue backed by a local imported database, not the public OSM Nominatim endpoint. Never use the public OSM tile endpoint as an unmetered tile API.
-- GeoNames is the initial seed candidate; import only English display names and useful aliases, preserve attribution and source ID, and audit how country-specific municipal records map to the `CITY`/`MUNICIPALITY` type.
+- The catalogue comes from OpenStreetMap administrative boundaries (ADR-0010): display `name:en`, else the local name; keep `name`, `name:en`, and `official_name` as aliases; preserve the OSM relation ID, Wikidata ID, and source release; show "© OpenStreetMap contributors" (ODbL).
+- The country view draws city borders from a static PMTiles asset built by the same pipeline run as the catalogue. Features carry the catalogue UUID, so visited cities are colored by ID; the Atlas API returns IDs, not geometries.
 - Place search should support English names and English aliases; results display an English canonical name plus administrative context and country to distinguish duplicates.
 - Catalogue ingestion is an admin/developer operation, not a user API. It is repeatable and idempotent, logs source/version and counts, and retires rather than destroys records referenced by users.
-- Missing small localities are not created as free-form records. The user selects the corresponding supported city/municipality. The app must show enough administrative context to choose the correct one.
+- Missing small localities are not created as free-form records. The user selects the city that contains them. The app must show enough administrative context to choose the correct one.
 
 ## 14. Web client implementation
 
@@ -678,5 +680,6 @@ The implementation should include, but this document does not run, the following
 - [OpenFreeMap](https://openfreemap.org/) and [service terms](https://openfreemap.org/tos/) — public vector-tile service and its operating terms.
 - [OpenStreetMap copyright and attribution](https://www.openstreetmap.org/copyright) — attribution requirements for OSM-derived map data.
 - [Natural Earth](https://www.naturalearthdata.com/about/) — public-domain map dataset information.
-- [GeoNames](https://www.geonames.org/about.html) and [export/license information](https://www.geonames.org/export/) — place data source and attribution terms.
+- [Geofabrik downloads](https://download.geofabrik.de/) — dated per-country OpenStreetMap extracts used for the place catalogue.
+- [Open Database License (ODbL) 1.0](https://opendatacommons.org/licenses/odbl/1-0/) — licence of OpenStreetMap data and of the derived catalogue and tiles.
 - [OWASP Cross-Site Request Forgery Prevention Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html) — CSRF tokens and same-origin checks.
